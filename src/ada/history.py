@@ -93,7 +93,7 @@ def _summarize(data: dict) -> dict:
     for ev in data.get("events") or []:
         if ev.get("type") != "tool_call":
             continue
-        item = {"tool": ev.get("tool", "run_ncm")}
+        item = {"tool": ev.get("tool", "run_music")}
         if ev.get("command") is not None:
             item["command"] = ev["command"]
         elif ev.get("args") is not None:
@@ -125,7 +125,7 @@ def _detail(data: dict) -> dict:
             continue
         item = {"type": kind, "step": ev.get("step")}
         if kind == "tool_call":
-            item["tool"] = ev.get("tool", "run_ncm")
+            item["tool"] = ev.get("tool", "run_music")
             if ev.get("command") is not None:
                 item["command"] = ev["command"]
             elif ev.get("args") is not None:

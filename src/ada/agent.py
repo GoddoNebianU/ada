@@ -1,4 +1,4 @@
-"""Minimal tool-calling agent loop for ncm-cli."""
+"""Minimal tool-calling agent loop for Ada's built-in music commands."""
 
 from __future__ import annotations
 
@@ -11,44 +11,51 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import __version__, history, ncm
+from . import __version__, history, music
 from .config import Config
 
-SYSTEM_PROMPT = """你是 Ada，用来操作网易云音乐命令行工具 ncm-cli 的助手。用户用自然语言提出需求，你通过 run_ncm 调用 ncm-cli，然后用简洁中文回复。
+SYSTEM_PROMPT = """你是 Ada，内置网易云音乐播放器的助手。用户用自然语言提出需求，你通过 run_music 调用 Ada 内置的音乐命令，然后用简洁中文回复。内置后端走 api-enhanced（App 协议）+ mpv，曲库与手机 App 一致；不要提及或假设系统安装了 ncm-cli。
+
+命令速查（所有 ID 都是数字）：
+- 搜索：search song|album|playlist|artist|all --keyword "xxx"
+- 播放：play --song --original-id <id>；播放歌单：play --playlist --original-id <歌单id>
+- 播控：pause / resume / stop / next / prev / seek <秒> / volume <0-100> / state
+- 队列：queue；queue add --original-id <id> [--next]；queue clear
+- 收藏/歌词：song like|dislike --original-id <id>；song lyric --original-id <id>
+- 歌单：playlist created|collected；playlist create --playlistName "xxx"；playlist tracks --playlistId <id>；playlist add|remove --playlistId <id> --ids 1,2
+- 专辑/艺人：album tracks --albumId <id>；artist songs --artistId <id>
+- 推荐/用户：recommend daily|fm；user info|favorite|history
+- 不确定参数时执行 run_music(["help"]) 查看完整用法。
 
 规则：
-1. 直接完成用户要求，不要询问确认；不确定参数时先调用 ncm-cli <命令> --help。流程尽量短：通常搜索一次再播放一次即可，找到可播放歌曲后立刻播放并回复，不要反复搜索，也不要连续执行相同命令。
-2. 搜索命令是 ncm-cli search song|album|playlist|all|mv|podcast|voice --keyword "xxx"（没有 search artist；找艺人及专辑歌曲用 search all 或 search album）。
-3. 结果中 id 是加密 ID，originalId 是明文 ID。visible 为 false 的歌曲不可播放，绝对不要播放或加入队列，也不要谎称已播放。
-4. 播放歌曲：ncm-cli play --song --encrypted-id <id> --original-id <originalId>。多首歌时先 play 第一首，其余用 queue add --encrypted-id <id> --original-id <originalId> 加入队列。
-5. 播放歌单：ncm-cli play --playlist --encrypted-id <歌单ID> --original-id <歌单ID>（歌单 ID 用数字）。
-6. 播控：play / pause / resume / stop / next / prev / seek <秒> / volume <0-100> / state / queue。
-7. 用户要求“最新”的歌曲或专辑时：不要依赖搜索结果的默认排序。用 search album 结果中的 publishDate 从新到旧选专辑，再用 ncm-cli album tracks --albumId <专辑加密 id> 查看歌曲（注意参数是专辑的 id，不是 originalId；可先 --help 确认）；若最新专辑里的歌曲 visible=false，说明不可播放，继续找下一张专辑，并在回复中说明最新的不可播。没有日期依据时不要声称“最新”。
-8. 其他命令不要自己加 --userInput，程序会自动附加。
-9. 回复用户时尽量给可点击链接，链接必须使用明文 ID：
-   - 歌曲 https://music.163.com/#/song?id=<originalId>
+1. 直接完成用户要求，不要询问确认。流程尽量短：通常搜索一次再播放一次即可；找到可播放歌曲后立刻播放并回复，不要反复搜索，也不要连续执行相同命令。
+2. 搜索结果中的 id 与 originalId 是同一个数字 ID；播放时 --encrypted-id 可填同一个数字或省略。visible 为 false 的歌曲当前账号不可播放，绝对不要播放或加入队列，也不要谎称已播放。
+3. 多首歌时先 play 第一首，其余用 queue add --original-id <id> 加入队列。
+4. 用户要求“最新”的歌曲或专辑时：不要依赖搜索结果默认排序。用 search album 结果里的 publishDate 从新到旧选专辑，再用 album tracks --albumId <专辑数字 id> 查看歌曲并检查 visible；若最新专辑里的歌曲 visible=false，说明不可播放，继续找下一张专辑，并在回复中说明最新的不可播。没有日期依据时不要声称“最新”。
+5. 回复用户时尽量给可点击链接，链接使用数字 ID：
+   - 歌曲 https://music.163.com/#/song?id=<id>
    - 歌单 https://music.163.com/#/playlist?id=<id>
    - 专辑 https://music.163.com/#/album?id=<id>
    - 艺人 https://music.163.com/#/artist?id=<id>
-10. 如果 ncm-cli 返回未登录，告诉用户先运行 ncm-cli login；如果返回“请求总量超限”，直接把原因告诉用户，不要重试。
-11. 只根据工具返回的内容回答，不要编造歌曲、ID 或执行结果。
-12. 不要调用 ncm-cli 的登录/登出/配置/升级/网盘上传/评论发布/笔记发布/播客发布/AI 写歌等命令。
-13. 每次运行不自动继承上一次对话。用户说“上次/刚才错了/重试/改正/为什么失败”时，先用 read_history 查看最近运行记录（默认最近 5 次，不含本次），根据里面的命令和输出修正后再执行。如果返回的记录不够（例如返回了无关的旧记录），可增大 limit 或按 run_id 查看详情；不要因为只看到 1 条就断定没有更早的历史。
+6. 如果返回未登录，告诉用户运行 `ada --login` 扫码登录；如果返回风控/超限，直接把原因告诉用户，不要重试。
+7. 只根据工具返回的内容回答，不要编造歌曲、ID 或执行结果。
+8. 不要尝试调用 login/logout/config/upgrade/upload/comment/note/podcast/AI写歌 等命令。
+9. 每次运行不自动继承上一次对话。用户说“上次/刚才错了/重试/改正/为什么失败”时，先用 read_history 查看最近运行记录（默认最近 5 次，不含本次），根据里面的命令和输出修正后再执行。如果返回的记录不够，可增大 limit 或按 run_id 查看详情；不要因为只看到 1 条就断定没有更早的历史。
 """
 
 TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "run_ncm",
-            "description": "执行 ncm-cli 命令并返回退出码和输出",
+            "name": "run_music",
+            "description": "执行 Ada 内置音乐命令（搜索、播放、队列、歌单等，参数语法同 ncm-cli 但使用数字 ID）并返回退出码和输出",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "args": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "传给 ncm-cli 的参数列表，例如 [\"next\"] 或 [\"search\",\"song\",\"--keyword\",\"xxx\"]",
+                        "description": "命令参数列表，例如 [\"next\"] 或 [\"search\",\"song\",\"--keyword\",\"xxx\"]",
                     }
                 },
                 "required": ["args"],
@@ -212,27 +219,27 @@ def run_agent(config: Config, user_text: str) -> str:
                 try:
                     parsed = json.loads(raw_args or "{}")
                     if not isinstance(parsed, dict):
-                        raise ncm.NcmError("工具参数必须是 JSON 对象")
-                    if name == "run_ncm":
+                        raise music.MusicError("工具参数必须是 JSON 对象")
+                    if name == "run_music":
                         if "args" not in parsed:
-                            raise ncm.NcmError("工具参数必须是 {\"args\": [...]}")
+                            raise music.MusicError("工具参数必须是 {\"args\": [...]}")
                         key = json.dumps(parsed["args"], ensure_ascii=False, sort_keys=True)
                         seen_calls[key] = seen_calls.get(key, 0) + 1
                         if seen_calls[key] > MAX_REPEATS:
-                            raise ncm.NcmError("同一命令已重复执行多次，请停止重试，换一种做法或直接回复用户")
-                        command = ncm.build_command(parsed["args"], user_text)
-                        result = ncm.run(parsed["args"], user_text, timeout=config.timeout)
+                            raise music.MusicError("同一命令已重复执行多次，请停止重试，换一种做法或直接回复用户")
+                        command = music.display_command(parsed["args"])
+                        result = music.run_command(parsed["args"], user_text, timeout=config.timeout)
                     elif name == "read_history":
                         limit = parsed.get("limit", 5)
                         run_id = parsed.get("run_id")
                         if limit is not None and (not isinstance(limit, int) or isinstance(limit, bool)):
-                            raise ncm.NcmError("limit 必须是整数")
+                            raise music.MusicError("limit 必须是整数")
                         if run_id is not None and not isinstance(run_id, str):
-                            raise ncm.NcmError("run_id 必须是字符串")
+                            raise music.MusicError("run_id 必须是字符串")
                         current_id = recorder.data.get("id") if recorder.data else None
                         result = history.read_history(limit=limit or 5, run_id=run_id, exclude_id=current_id)
                     else:
-                        raise ncm.NcmError(f"未知工具: {name}")
+                        raise music.MusicError(f"未知工具: {name}")
                     event = {
                         "step": step,
                         "call_id": call_id,
@@ -245,7 +252,7 @@ def run_agent(config: Config, user_text: str) -> str:
                     if command is not None:
                         event["command"] = command
                     recorder.event("tool_call", **event)
-                except (json.JSONDecodeError, ncm.NcmError) as exc:
+                except (json.JSONDecodeError, music.MusicError) as exc:
                     recorder.event(
                         "tool_call",
                         step=step,

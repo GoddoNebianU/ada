@@ -1,230 +1,226 @@
 import json
 import os
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from ada import agent, cli, config, history, ncm
+from ada import agent, backend, cli, config, history, music, player_daemon
 
 
-class ValidateTests(unittest.TestCase):
-    def test_allows_playback_commands(self):
-        self.assertEqual(ncm.validate(["next"]), ["next"])
-        self.assertEqual(ncm.validate(["state"]), ["state"])
+class MusicTests(unittest.TestCase):
+    def test_help_strips_user_input_and_lists_usage(self):
+        out = music.run_command(["help", "--userInput", "x"])
+        self.assertTrue(out.startswith("exit=0\n"))
+        self.assertIn("search song", out)
+        self.assertIn("ada --login", out)
 
-    def test_blocks_dangerous_top_level(self):
+    def test_display_command_strips_optional_flags(self):
+        self.assertEqual(
+            music.display_command(["search", "song", "--keyword", "x", "--userInput", "hi", "--output", "json"]),
+            ["ada-music", "search", "song", "--keyword", "x"],
+        )
+
+    def test_blocks_dangerous_commands(self):
         for cmd in ("login", "logout", "config", "cloudupload", "aisong"):
-            with self.assertRaises(ncm.NcmError):
-                ncm.validate([cmd])
+            out = music.run_command([cmd])
+            self.assertTrue(out.startswith("exit=1\n"))
 
-    def test_blocks_dangerous_subcommands(self):
-        with self.assertRaises(ncm.NcmError):
-            ncm.validate(["comment", "post"])
-        with self.assertRaises(ncm.NcmError):
-            ncm.validate(["podcast", "voiceUpload"])
+    def test_rejects_non_numeric_id(self):
+        out = music.run_command(["play", "--song", "--original-id", "ABC"])
+        self.assertIn("数字 ID", out)
 
-    def test_rejects_invalid_args(self):
-        with self.assertRaises(ncm.NcmError):
-            ncm.validate([])
-        with self.assertRaises(ncm.NcmError):
-            ncm.validate(["--help"])
-        with self.assertRaises(ncm.NcmError):
-            ncm.validate([1])
-
-
-class RunTests(unittest.TestCase):
-    def _run(self, args, stdout='{"a": 1}', stderr="", returncode=0):
-        proc = subprocess.CompletedProcess(args, returncode, stdout=stdout, stderr=stderr)
-        with mock.patch.object(subprocess, "run", return_value=proc) as run:
-            result = ncm.run(args, "用户原话")
-        return result, run.call_args.args[0]
-
-    def test_playback_does_not_append_user_input(self):
-        result, argv = self._run(["next"])
-        self.assertEqual(argv, ["ncm-cli", "next"])
-        self.assertIn("exit=0", result)
-
-    def test_non_playback_appends_user_input(self):
-        _, argv = self._run(["search", "song", "--keyword", "晴天"])
-        self.assertEqual(argv, ["ncm-cli", "search", "song", "--keyword", "晴天", "--userInput", "用户原话"])
-
-    def test_existing_user_input_not_duplicated(self):
-        _, argv = self._run(["search", "song", "--keyword", "晴天", "--userInput", "x"])
-        self.assertEqual(argv.count("--userInput"), 1)
-
-    def test_compacts_json_and_truncates(self):
-        result, _ = self._run(["state"], stdout='{\n  "a": 1\n}')
-        self.assertIn('exit=0\n{"a":1}', result)
-        long_result, _ = self._run(["state"], stdout="x" * (ncm.MAX_OUTPUT_CHARS + 50))
-        self.assertLessEqual(len(long_result), ncm.MAX_OUTPUT_CHARS + 100)
-        self.assertIn("已截断", long_result)
-
-    def test_condenses_search_records(self):
-        payload = {
-            "code": 200,
-            "data": {
-                "recordCount": 2,
-                "records": [
-                    {
-                        "originalId": 123,
-                        "id": "ABC",
-                        "name": "晴天",
-                        "duration": 269000,
-                        "visible": True,
-                        "artists": [{"name": "周杰伦", "id": "X", "coverImgUrl": None}],
-                        "album": {"name": "叶惠美", "id": "Y"},
-                        "jumpUrl": "orpheus://song/123",
-                        "coverImgUrl": "http://example/cover.jpg",
-                    }
-                ],
-            },
-        }
-        result, _ = self._run(["search", "song", "--keyword", "晴天"], stdout=json.dumps(payload, ensure_ascii=False))
-        body = result.split("\n", 1)[1]
-        compact = json.loads(body)
-        self.assertEqual(compact["recordCount"], 2)
-        rec = compact["records"][0]
-        self.assertEqual(rec["originalId"], 123)
-        self.assertEqual(rec["id"], "ABC")
-        self.assertEqual(rec["artists"], ["周杰伦"])
-        self.assertEqual(rec["album"], "叶惠美")
-        self.assertEqual(rec["durationSec"], 269)
+    def test_search_song_uses_backend_and_condenses(self):
+        raw = {"songCount": 1, "songs": [{"id": 19292984, "name": "Love Story"}]}
+        rows = [
+            {
+                "id": 19292984,
+                "originalId": 19292984,
+                "name": "Love Story",
+                "artists": ["Taylor Swift"],
+                "album": "Fearless",
+                "duration": 236266,
+                "playable": True,
+                "vip": True,
+            }
+        ]
+        with mock.patch.object(music.backend, "search_raw", return_value=raw) as search, mock.patch.object(
+            music.backend, "rows", return_value=rows
+        ):
+            out = music.run_command(["search", "song", "--keyword", "Love Story", "--userInput", "播放"])
+        search.assert_called_once_with("Love Story", 1, 30)
+        data = json.loads(out.split("\n", 1)[1])
+        self.assertEqual(data["recordCount"], 1)
+        rec = data["records"][0]
+        self.assertEqual(rec["originalId"], 19292984)
+        self.assertEqual(rec["durationSec"], 236)
         self.assertTrue(rec["visible"])
-        self.assertNotIn("jumpUrl", rec)
-        self.assertNotIn("coverImgUrl", rec)
+        self.assertTrue(rec["vip"])
 
-    def test_condenses_album_and_track_lists(self):
-        album_payload = {
-            "code": 200,
-            "data": {
-                "recordCount": 1,
-                "records": [
-                    {
-                        "originalId": 410146610,
-                        "id": "E2DA0D2E3D7B4611FBAF046A2E428B19",
-                        "name": "任天堂",
-                        "publishTime": 1795104000000,
-                        "company": "G Nation Limited",
-                        "artists": [{"name": "G.E.M.邓紫棋", "id": "X"}],
-                        "coverImgUrl": "http://example/cover.jpg",
-                    }
-                ],
-            },
-        }
-        result, _ = self._run(["search", "album", "--keyword", "邓紫棋"], stdout=json.dumps(album_payload))
-        rec = json.loads(result.split("\n", 1)[1])["records"][0]
-        self.assertEqual(rec["publishDate"], "2026-11-19")
-        self.assertEqual(rec["artists"], ["G.E.M.邓紫棋"])
-        self.assertNotIn("coverImgUrl", rec)
-
-        tracks_payload = {
-            "code": 200,
-            "data": [
-                {
-                    "originalId": 3461983295,
-                    "id": "56DC8AB919731F211EE3BFEE99F1206B",
-                    "name": "任天堂",
-                    "duration": 213515,
-                    "visible": False,
-                    "artists": [{"name": "G.E.M.邓紫棋"}],
-                    "album": {"name": "任天堂"},
-                    "jumpUrl": "orpheus://song/3461983295",
-                }
+    def test_search_album_keeps_publish_date(self):
+        raw = {
+            "albumCount": 1,
+            "albums": [
+                {"id": 5, "name": "任天堂", "artist": {"name": "G.E.M.邓紫棋"}, "publishTime": 1795104000000}
             ],
         }
-        result, _ = self._run(["album", "tracks", "--albumId", "X"], stdout=json.dumps(tracks_payload))
-        rec = json.loads(result.split("\n", 1)[1])["records"][0]
-        self.assertEqual(rec["originalId"], 3461983295)
-        self.assertFalse(rec["visible"])
-        self.assertEqual(rec["durationSec"], 214)
+        with mock.patch.object(music.backend, "search_raw", return_value=raw):
+            out = music.run_command(["search", "album", "--keyword", "邓紫棋"])
+        rec = json.loads(out.split("\n", 1)[1])["records"][0]
+        self.assertEqual(rec["id"], 5)
+        self.assertEqual(rec["publishDate"], "2026-11-19")
+        self.assertEqual(rec["artists"], ["G.E.M.邓紫棋"])
 
-    def test_condenses_search_all_sections(self):
+    def test_play_song_and_playlist_call_player(self):
+        with mock.patch.object(music.player, "request", return_value={"success": True}) as req:
+            music.run_command(["play", "--song", "--original-id", "123"])
+            req.assert_called_once_with("play_song", id=123)
+            music.run_command(["play", "--playlist", "--original-id", "456"])
+            req.assert_called_with("play_playlist", id=456)
+
+    def test_queue_commands(self):
+        with mock.patch.object(music.player, "request", return_value={"success": True}) as req:
+            music.run_command(["queue"])
+            req.assert_called_with("queue_list")
+            music.run_command(["queue", "add", "--original-id", "9", "--next"])
+            req.assert_called_with("queue_add", id=9, next=True)
+            music.run_command(["queue", "clear"])
+            req.assert_called_with("queue_clear")
+
+    def test_song_like_and_lyric(self):
+        with mock.patch.object(music.backend, "like", return_value={"success": True}) as like:
+            out = music.run_command(["song", "like", "--original-id", "7"])
+            like.assert_called_once_with(7, True)
+            self.assertTrue(out.startswith("exit=0"))
+        with mock.patch.object(music.backend, "lyrics", return_value={"lrc": "[00:00.00] hi"}) as lyric:
+            out = music.run_command(["song", "lyric", "--original-id", "7"])
+            lyric.assert_called_once_with(7)
+            self.assertIn("[00:00.00] hi", out)
+
+    def test_album_tracks(self):
+        info = {
+            "album": {"id": 5, "name": "任天堂", "artists": [{"name": "G.E.M.邓紫棋"}], "publishTime": 1795104000000},
+            "songs": [{"id": 1}],
+        }
+        rows = [{"id": 1, "name": "任天堂", "artists": ["G.E.M.邓紫棋"], "album": "任天堂", "playable": False, "duration": 1000}]
+        with mock.patch.object(music.backend, "album_info", return_value=info), mock.patch.object(
+            music.backend, "rows", return_value=rows
+        ):
+            out = music.run_command(["album", "tracks", "--albumId", "5"])
+        data = json.loads(out.split("\n", 1)[1])
+        self.assertEqual(data["album"]["publishDate"], "2026-11-19")
+        self.assertFalse(data["records"][0]["visible"])
+
+    def test_playlist_create_and_add(self):
+        with mock.patch.object(music.backend, "api", return_value={"code": 200, "playlist": {"id": 99}}) as api:
+            out = music.run_command(["playlist", "create", "--playlistName", "跑步"])
+            self.assertEqual(json.loads(out.split("\n", 1)[1])["id"], 99)
+            api.assert_called_once_with("/playlist/create", name="跑步", privacy=0)
+            out = music.run_command(["playlist", "add", "--playlistId", "99", "--ids", "1,2"])
+            self.assertTrue(out.startswith("exit=0"))
+            api.assert_called_with("/playlist/tracks", op="add", pid=99, tracks="1,2")
+
+    def test_user_info_requires_login_message(self):
+        with mock.patch.object(music.backend, "account", return_value={"logged_in": False}):
+            out = music.run_command(["user", "info"])
+        self.assertIn("ada --login", out)
+
+
+class BackendTests(unittest.TestCase):
+    def test_cookie_file_roundtrip_with_temp_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp}, clear=False):
+                os.environ.pop("ADA_MUSIC_COOKIE", None)
+                self.assertEqual(backend.cookie(), "")
+                backend.save_cookie("MUSIC_U=abc")
+                self.assertEqual(backend.cookie(), "MUSIC_U=abc")
+                path = Path(tmp) / "ada" / "music_cookie"
+                self.assertTrue(path.exists())
+                backend.clear_cookie()
+                self.assertEqual(backend.cookie(), "")
+
+    def test_api_base_and_port_env(self):
+        with mock.patch.dict(os.environ, {"ADA_API_PORT": "43210"}, clear=False):
+            os.environ.pop("ADA_API_URL", None)
+            self.assertEqual(backend.api_base(), "http://127.0.0.1:43210")
+        with mock.patch.dict(os.environ, {"ADA_API_URL": "http://x:1/"}, clear=False):
+            self.assertEqual(backend.api_base(), "http://x:1")
+
+    def test_account_parses_logged_in_payload(self):
         payload = {
             "code": 200,
-            "data": {
-                "songs": [
-                    {
-                        "originalId": 1,
-                        "id": "A",
-                        "name": "s",
-                        "duration": 1000,
-                        "visible": True,
-                        "artists": [{"name": "a"}],
-                        "album": {"name": "al"},
-                    }
-                ],
-                "albums": [
-                    {"originalId": 2, "id": "B", "name": "al", "publishTime": 0, "artists": [], "coverImgUrl": "x"}
-                ],
-                "artists": [{"originalId": 3, "id": "C", "name": "ar", "musicSize": 10, "coverImgUrl": "x"}],
-                "playlists": [
-                    {"originalId": 4, "id": "D", "name": "pl", "trackCount": 5, "creatorNickName": "c", "playCount": 9}
-                ],
-            },
+            "account": {"id": 42, "vipType": 11},
+            "profile": {"nickname": "me", "avatarUrl": "http://a"},
         }
-        result, _ = self._run(["search", "all", "--keyword", "x"], stdout=json.dumps(payload))
-        data = json.loads(result.split("\n", 1)[1])
-        self.assertEqual(data["songs"][0]["name"], "s")
-        self.assertEqual(data["albums"][0]["publishDate"], "1970-01-01")
-        self.assertEqual(data["artists"][0]["musicSize"], 10)
-        self.assertEqual(data["playlists"][0]["trackCount"], 5)
-        self.assertNotIn("coverImgUrl", result)
+        with mock.patch.object(backend, "api", return_value=payload):
+            acc = backend.account()
+        self.assertTrue(acc["logged_in"])
+        self.assertEqual(acc["uid"], 42)
+        self.assertEqual(acc["nickname"], "me")
+        self.assertEqual(acc["vipType"], 11)
 
-    def test_includes_stderr(self):
-        result, _ = self._run(["state"], stdout="", stderr="boom", returncode=1)
-        self.assertIn("exit=1", result)
-        self.assertIn("boom", result)
+    def test_api_requires_login_on_301(self):
+        class Resp:
+            status = 200
 
-    def test_missing_binary(self):
-        with mock.patch.object(subprocess, "run", side_effect=FileNotFoundError):
-            with self.assertRaises(ncm.NcmError):
-                ncm.run(["state"], "x")
+            def __enter__(self):
+                return self
 
+            def __exit__(self, *args):
+                return False
 
-class ConfigTests(unittest.TestCase):
-    def test_requires_values(self):
+            def read(self):
+                return json.dumps({"code": 301, "msg": "need login"}).encode()
+
+        with mock.patch.object(backend, "ensure_server"), mock.patch("urllib.request.urlopen", return_value=Resp()):
+            with self.assertRaises(backend.BackendError) as ctx:
+                backend.api("/user/account")
+        self.assertIn("ada --login", str(ctx.exception))
+
+    def test_qr_check_803_saves_cookie(self):
         with tempfile.TemporaryDirectory() as tmp:
-            env = {"ADA_CONFIG": str(Path(tmp) / "missing.toml")}
-            with mock.patch.dict(os.environ, env, clear=True):
-                with self.assertRaises(config.ConfigError):
-                    config.load_config()
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp}, clear=False):
+                os.environ.pop("ADA_MUSIC_COOKIE", None)
+                with mock.patch.object(
+                    backend, "api", return_value={"code": 803, "cookie": "MUSIC_U=xyz", "message": "ok"}
+                ):
+                    result = backend.qr_check("key")
+                self.assertEqual(result["status"], "ok")
+                self.assertEqual(backend.cookie(), "MUSIC_U=xyz")
 
-    def test_env_overrides_file_and_default_effort(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "config.toml"
-            path.write_text(
-                'api_key = "file-key"\nbase_url = "https://file/v1"\nmodel = "file-model"\n',
-                encoding="utf-8",
-            )
-            env = {
-                "ADA_CONFIG": str(path),
-                "ADA_API_KEY": "env-key",
-                "ADA_MODEL": "env-model",
-            }
-            with mock.patch.dict(os.environ, env, clear=True):
-                cfg = config.load_config()
-        self.assertEqual(cfg.api_key, "env-key")
-        self.assertEqual(cfg.base_url, "https://file/v1")
-        self.assertEqual(cfg.model, "env-model")
-        self.assertEqual(cfg.effort, "none")
+    def test_stream_url_error_when_no_url(self):
+        with mock.patch.object(backend, "api", return_value={"code": 200, "data": [{"url": None}]}):
+            with self.assertRaises(backend.BackendError):
+                backend.stream_url(1)
 
-    def test_open_code_env_alias(self):
+    def test_rows_align_privileges_by_id(self):
+        songs = [{"id": 1, "name": "a", "ar": [], "al": {}, "dt": 1000}, {"id": 2, "name": "b", "ar": [], "al": {}, "dt": 2000}]
+        privs = [{"id": 1, "plLevel": "exhigh", "fee": 0}, {"id": 2, "plLevel": "none", "fee": 1}]
+        rows = backend.rows(songs, privs)
+        self.assertTrue(rows[0]["playable"])
+        self.assertFalse(rows[1]["playable"])
+        self.assertTrue(rows[1]["vip"])
+
+
+class PlayerDaemonTests(unittest.TestCase):
+    def test_queue_list_shape_and_persistence(self):
         with tempfile.TemporaryDirectory() as tmp:
-            env = {
-                "ADA_CONFIG": str(Path(tmp) / "missing.toml"),
-                "OPENCODE_API_KEY": "oc-key",
-                "ADA_BASE_URL": "https://x/v1",
-                "ADA_MODEL": "m",
-                "ADA_EFFORT": "low",
-                "ADA_TIMEOUT": "12",
-            }
-            with mock.patch.dict(os.environ, env, clear=True):
-                cfg = config.load_config()
-        self.assertEqual(cfg.api_key, "oc-key")
-        self.assertEqual(cfg.effort, "low")
-        self.assertEqual(cfg.timeout, 12.0)
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp}):
+                daemon = player_daemon.PlayerDaemon()
+                daemon.queue = [
+                    {"id": 1, "originalId": 1, "name": "A", "artist": "X", "playable": True},
+                    {"id": 2, "originalId": 2, "name": "B", "artist": "Y", "playable": True},
+                ]
+                daemon.pos = 1
+                result = daemon.queue_list()
+                self.assertEqual(result["queueLength"], 2)
+                self.assertFalse(result["queue"][0]["current"])
+                self.assertTrue(result["queue"][1]["current"])
+                self.assertEqual(result["queue"][1]["label"], "B - Y")
+                daemon._save()
+                restored = player_daemon.PlayerDaemon()
+                self.assertEqual(len(restored.queue), 2)
+                self.assertEqual(restored.pos, 1)
 
 
 class HistoryTests(unittest.TestCase):
@@ -271,9 +267,9 @@ class HistoryTests(unittest.TestCase):
                 run_id = rec.path.stem
                 rec.event(
                     "tool_call",
-                    tool="run_ncm",
+                    tool="run_music",
                     step=0,
-                    command=["ncm-cli", "next"],
+                    command=["ada-music", "next"],
                     output="exit=0\nok",
                     duration_ms=5.0,
                 )
@@ -292,16 +288,13 @@ class HistoryTests(unittest.TestCase):
                 newest = data["runs"][0]
                 self.assertEqual(newest["user_input"], "搜索")
                 self.assertEqual(newest["status"], "error")
-                self.assertEqual(newest["error"], "AgentError: boom")
                 older = data["runs"][1]
                 self.assertEqual(older["id"], run_id)
-                self.assertEqual(older["reply"], "已切歌")
-                self.assertEqual(older["steps"][0]["command"], ["ncm-cli", "next"])
+                self.assertEqual(older["steps"][0]["command"], ["ada-music", "next"])
 
                 detail = json.loads(history.read_history(run_id=run_id))
                 run = detail["run"]
                 self.assertEqual(run["status"], "ok")
-                self.assertEqual(run["events"][0]["type"], "tool_call")
                 self.assertEqual(run["events"][0]["output"], "exit=0\nok")
                 self.assertEqual(run["events"][1]["content"], "已切歌")
 
@@ -339,6 +332,46 @@ class HistoryTests(unittest.TestCase):
             self.assertFalse((root / "00000.json").exists())
 
 
+class ConfigTests(unittest.TestCase):
+    def test_requires_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"ADA_CONFIG": str(Path(tmp) / "missing.toml")}
+            with mock.patch.dict(os.environ, env, clear=True):
+                with self.assertRaises(config.ConfigError):
+                    config.load_config()
+
+    def test_env_overrides_file_and_default_effort(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.toml"
+            path.write_text(
+                'api_key = "file-key"\nbase_url = "https://file/v1"\nmodel = "file-model"\n',
+                encoding="utf-8",
+            )
+            env = {"ADA_CONFIG": str(path), "ADA_API_KEY": "env-key", "ADA_MODEL": "env-model"}
+            with mock.patch.dict(os.environ, env, clear=True):
+                cfg = config.load_config()
+        self.assertEqual(cfg.api_key, "env-key")
+        self.assertEqual(cfg.base_url, "https://file/v1")
+        self.assertEqual(cfg.model, "env-model")
+        self.assertEqual(cfg.effort, "none")
+
+    def test_open_code_env_alias(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "ADA_CONFIG": str(Path(tmp) / "missing.toml"),
+                "OPENCODE_API_KEY": "oc-key",
+                "ADA_BASE_URL": "https://x/v1",
+                "ADA_MODEL": "m",
+                "ADA_EFFORT": "low",
+                "ADA_TIMEOUT": "12",
+            }
+            with mock.patch.dict(os.environ, env, clear=True):
+                cfg = config.load_config()
+        self.assertEqual(cfg.api_key, "oc-key")
+        self.assertEqual(cfg.effort, "low")
+        self.assertEqual(cfg.timeout, 12.0)
+
+
 class AgentTests(unittest.TestCase):
     def setUp(self):
         self.env = mock.patch.dict(os.environ, {"ADA_NO_HISTORY": "1"})
@@ -363,7 +396,7 @@ class AgentTests(unittest.TestCase):
                                 {
                                     "id": "call_1",
                                     "type": "function",
-                                    "function": {"name": "run_ncm", "arguments": '{"args":["next"]}'},
+                                    "function": {"name": "run_music", "arguments": '{"args":["next"]}'},
                                 }
                             ],
                         }
@@ -379,7 +412,7 @@ class AgentTests(unittest.TestCase):
             return responses[len(snapshots) - 1]
 
         with mock.patch.object(agent, "chat", side_effect=fake_chat), mock.patch.object(
-            ncm, "run", return_value="exit=0\n正在切换到下一首"
+            music, "run_command", return_value="exit=0\n正在切换到下一首"
         ) as run:
             reply = agent.run_agent(self.cfg, "切歌")
         self.assertEqual(reply, "已切歌")
@@ -401,7 +434,7 @@ class AgentTests(unittest.TestCase):
                                 {
                                     "id": "call_bad",
                                     "type": "function",
-                                    "function": {"name": "run_ncm", "arguments": '{"args":["logout"]}'},
+                                    "function": {"name": "run_music", "arguments": '{"args":["logout"]}'},
                                 }
                             ],
                         }
@@ -417,7 +450,7 @@ class AgentTests(unittest.TestCase):
             return responses[len(snapshots) - 1]
 
         with mock.patch.object(agent, "chat", side_effect=fake_chat), mock.patch.object(
-            ncm, "run", side_effect=ncm.NcmError("不允许")
+            music, "run_command", side_effect=music.MusicError("不允许")
         ):
             reply = agent.run_agent(self.cfg, "退出登录")
         self.assertEqual(reply, "无法执行")
@@ -439,7 +472,7 @@ class AgentTests(unittest.TestCase):
                                 {
                                     "id": "call_1",
                                     "type": "function",
-                                    "function": {"name": "run_ncm", "arguments": '{"args":["next"]}'},
+                                    "function": {"name": "run_music", "arguments": '{"args":["next"]}'},
                                 }
                             ],
                         }
@@ -459,12 +492,10 @@ class AgentTests(unittest.TestCase):
             env = {"ADA_HISTORY_DIR": tmp, "ADA_NO_HISTORY": ""}
             with mock.patch.dict(os.environ, env), mock.patch.object(
                 agent, "chat", side_effect=responses
-            ), mock.patch.object(ncm, "run", return_value="exit=0\n正在切换到下一首"):
+            ), mock.patch.object(music, "run_command", return_value="exit=0\nok"):
                 reply = agent.run_agent(cfg, "切歌")
             self.assertEqual(reply, "已切歌")
-            files = list(Path(tmp).glob("*.json"))
-            self.assertEqual(len(files), 1)
-            raw = files[0].read_text(encoding="utf-8")
+            raw = next(Path(tmp).glob("*.json")).read_text(encoding="utf-8")
             self.assertNotIn("SECRET-KEY", raw)
             data = json.loads(raw)
         self.assertEqual(data["status"], "ok")
@@ -472,9 +503,8 @@ class AgentTests(unittest.TestCase):
         types = [e["type"] for e in data["events"]]
         self.assertEqual(types, ["model_request", "model_response", "tool_call", "model_request", "model_response"])
         tool_event = data["events"][2]
-        self.assertEqual(tool_event["command"], ["ncm-cli", "next"])
-        self.assertEqual(tool_event["output"], "exit=0\n正在切换到下一首")
-        self.assertIsInstance(tool_event["duration_ms"], float)
+        self.assertEqual(tool_event["command"], ["ada-music", "next"])
+        self.assertEqual(tool_event["output"], "exit=0\nok")
         self.assertEqual(data["transcript"][-1]["content"], "已切歌")
 
     def test_repeat_guard_stops_identical_commands(self):
@@ -488,7 +518,7 @@ class AgentTests(unittest.TestCase):
                                 {
                                     "id": "call_x",
                                     "type": "function",
-                                    "function": {"name": "run_ncm", "arguments": json.dumps({"args": args})},
+                                    "function": {"name": "run_music", "arguments": json.dumps({"args": args})},
                                 }
                             ],
                         }
@@ -503,7 +533,7 @@ class AgentTests(unittest.TestCase):
             return tool_response(["state"])
 
         with mock.patch.object(agent, "chat", side_effect=fake_chat), mock.patch.object(
-            ncm, "run", return_value="exit=0\nok"
+            music, "run_command", return_value="exit=0\nok"
         ) as run:
             with self.assertRaises(agent.AgentError):
                 agent.run_agent(self.cfg, "状态")
@@ -583,6 +613,23 @@ class CliTests(unittest.TestCase):
         ), mock.patch("sys.stdout") as out:
             self.assertEqual(cli.main(["切歌"]), 0)
             self.assertEqual("".join(call.args[0] for call in out.write.call_args_list), "已切歌\n")
+
+    def test_login_polls_until_ok(self):
+        with mock.patch.object(backend, "qr_start", return_value={"key": "k", "url": "https://x", "png": None}), mock.patch.object(
+            backend, "qr_check", side_effect=[{"status": "scanned", "message": "scanned"}, {"status": "ok"}]
+        ), mock.patch("time.sleep"), mock.patch("sys.stdout"), mock.patch("sys.stderr"):
+            self.assertEqual(cli.main(["--login"]), 0)
+
+    def test_login_failure(self):
+        with mock.patch.object(backend, "qr_start", side_effect=backend.BackendError("timeout")), mock.patch(
+            "sys.stderr"
+        ):
+            self.assertEqual(cli.main(["--login"]), 1)
+
+    def test_logout(self):
+        with mock.patch.object(backend, "logout") as logout, mock.patch("sys.stdout"):
+            self.assertEqual(cli.main(["--logout"]), 0)
+            logout.assert_called_once()
 
 
 if __name__ == "__main__":

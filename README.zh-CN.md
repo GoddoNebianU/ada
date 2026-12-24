@@ -6,13 +6,18 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![uv](https://img.shields.io/badge/uv-package%20manager-DE5FE9?logo=astral&logoColor=white)](https://docs.astral.sh/uv/)
 
-一个专门用来操作 `ncm-cli` 的极简 AI agent 命令行程序。命令行只接收一个参数：你对 AI 说的一句话。Ada 让模型调用 `ncm-cli` 完成搜索、播放、切歌、队列、歌单等操作。
+一个快速、极简的网易云音乐 AI agent 命令行程序。命令行只接收一个参数：你对 AI 说的一句话。搜索、播放、切歌、队列、歌单、推荐、歌词都交给它。
+
+Ada 不再调用系统里的 `ncm-cli`。音乐后端内置在项目里：通过 [NeteaseCloudMusicApiEnhanced/api-enhanced](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced) 走网易云 App 协议（曲库与手机 App 一致，VIP 歌曲也能播放），由 `mpv` 负责本地播放。
 
 ## 前置条件
 
-- 已安装 `ncm-cli` 并已登录（`ncm-cli login --check` 通过）
 - [uv](https://docs.astral.sh/uv/)
+- Node.js >= 22（用于内置的 api-enhanced 后端）
+- `mpv`（本地播放）
 - 一个 OpenAI 兼容的 Chat Completions 接口（示例配置为 OpenCode Go 的 DeepSeek Flash）
+
+api-enhanced（`@neteasecloudmusicapienhanced/api`）会在首次运行时自动安装到 `~/.local/share/ada/api-enhanced`。
 
 ## 安装
 
@@ -26,6 +31,22 @@ uv tool install .
 uv run ada "切歌"
 ```
 
+## 登录
+
+```bash
+ada --login
+```
+
+会显示登录二维码（系统有 `xdg-open` 时会自动打开 `~/.local/state/ada/login_qr.png`）并打印登录链接，用网易云音乐 App 扫码确认即可。登录 cookie 保存在 `~/.local/state/ada/music_cookie`，权限为 `600`。
+
+如果二维码接口超时，可带代理重试：
+
+```bash
+HTTPS_PROXY=http://127.0.0.1:7890 ada --login
+```
+
+用 `ada --logout` 清除本地 cookie。
+
 ## 使用
 
 命令行只接收一个参数：你对 AI 说的话。
@@ -34,7 +55,7 @@ uv run ada "切歌"
 ada "切歌"
 ada "播放周杰伦的晴天"
 ada "现在放的是什么歌"
-ada "把周杰伦的晴天加进播放队列"
+ada "把 Taylor Swift 的 Love Story 加进播放队列"
 ```
 
 ## 配置
@@ -47,7 +68,7 @@ ada "把周杰伦的晴天加进播放队列"
 | `base_url` | `ADA_BASE_URL` | 必需，OpenAI 兼容接口地址（可写 `.../v1` 或完整的 `.../chat/completions`） |
 | `model` | `ADA_MODEL` | 必需 |
 | `effort` | `ADA_EFFORT` | 可选，`reasoning_effort`，默认 `none` 以降低延迟 |
-| `timeout` | `ADA_TIMEOUT` | 可选，单次请求与 `ncm-cli` 超时秒数，默认 `60` |
+| `timeout` | `ADA_TIMEOUT` | 可选，单次模型请求超时秒数，默认 `60` |
 
 参考 [config.example.toml](config.example.toml)：
 
@@ -59,35 +80,62 @@ effort = "none"
 timeout = 60
 ```
 
-也可只用环境变量：
+### 音乐后端选项
 
-```bash
-export OPENCODE_API_KEY="oc_sk_..."
-export ADA_BASE_URL="https://opencode.ai/inference/go/openai/v1"
-export ADA_MODEL="deepseek-v4.1-flash"
-ada "切歌"
-```
+| 环境变量 | 说明 |
+| --- | --- |
+| `ADA_MUSIC_COOKIE` | 直接提供登录 cookie（优先于 cookie 文件） |
+| `ADA_API_DIR` | api-enhanced 安装目录（默认 `~/.local/share/ada/api-enhanced`） |
+| `ADA_API_PORT` | 本地 api-enhanced 端口（默认 `39001`） |
+| `ADA_API_URL` | 使用已经在运行的外部 api-enhanced 服务，不自动启动 |
+| `ADA_QUALITY` | 音质等级（默认 `exhigh`） |
+| `ADA_MPV` | `mpv` 可执行文件路径 |
+| `ADA_NODE` / `ADA_NPM` | `node` / `npm` 路径 |
+| `ADA_API_PACKAGE` | 覆盖 npm 包规格（默认 `@neteasecloudmusicapienhanced/api@4.42.0`） |
 
 ## 工作方式
 
-1. 将你的话和一份精简的 `ncm-cli` 使用说明发给模型。
-2. 模型通过 `run_ncm` 选择 `ncm-cli` 命令；第二个工具 `read_history` 用于在你要求“改正/重试/查看失败原因”时读取之前的运行记录。
-3. Ada 校验并执行命令（非播控命令自动附加 `--userInput`），把输出回传给模型。
-4. 模型用中文总结结果，必要时附带 `music.163.com` 明文 ID 链接。
+1. 将你的话和一份精简的命令速查发给模型。
+2. 模型通过 `run_music` 执行内置音乐命令（语法与 `ncm-cli` 类似，但所有 ID 都是数字 ID）；第二个工具 `read_history` 用于在你要求“改正/重试/查看失败原因”时读取之前的运行记录。
+3. Ada 在进程内通过 api-enhanced 执行命令，并用常驻的本地播放器守护进程通过 JSON IPC 驱动 `mpv`（队列持久化在 `~/.local/state/ada/player.json`）。
+4. 模型用中文总结结果，必要时附带 `music.163.com` 数字 ID 链接。
+
+内置命令：
+
+```text
+search song|album|playlist|artist|all --keyword "xxx"
+play --song --original-id <id>        play --playlist --original-id <歌单id>
+pause / resume / stop / next / prev / state
+seek <秒> / volume <0-100>
+queue / queue add --original-id <id> [--next] / queue clear
+song like|dislike|lyric --original-id <id>
+playlist created|collected|create|tracks|add|remove
+album tracks --albumId <id>
+artist songs --artistId <id>
+recommend daily|fm
+user info|favorite|history
+```
+
+搜索结果里的 `visible` 表示当前账号能否播放；`visible=false` 的歌曲 Ada 不会播放。
 
 为响应速度做的取舍：
 
 - 只依赖 Python 标准库，无第三方运行时依赖，启动快。
 - 系统提示词精简固定，并持久化 `x-opencode-session` 以复用提示缓存。
 - 默认关闭推理（`effort = "none"`）。
-- `ncm-cli` 搜索返回的 JSON 会压缩为关键字段（歌曲最多 15 条；专辑/歌单/艺人保留日期、曲目数等，最多 5 条），避免模型读取 30 条冗长记录。
+- 搜索返回的 JSON 会压缩为关键字段（歌曲最多 15 条；专辑/歌单/艺人保留日期、曲目数等，最多 5 条）。
 - 判断“最新”时按专辑 `publishDate` 降序并检查 `visible`，不依赖搜索默认排序。
-- 单次请求最多 `12` 步工具循环；工具输出超过 12000 字符会截断。
-- 如需更低延迟，可把 `model` 换成服务商提供的更快变体（OpenCode Go 示例提供 `deepseek-v4.1-flash-fast`）。
+- 单次请求最多 `12` 步工具循环；相同命令最多执行 2 次；工具输出超过 12000 字符会截断。
+
+## 后端说明
+
+- api-enhanced 使用逆向的网易云 App 协议 + 你自己的账号 cookie，属于非官方接口；网易改版或风控时可能失效。请只用于自己的账号，不要分享或分发 cookie。
+- 本地 api-enhanced 只监听 `127.0.0.1`，cookie 通过 `Cookie` 请求头发送，不会出现在 URL 中。
+- 首次运行会安装 npm 后端依赖（约 300 个包），可能需要 30 秒左右。
 
 ## 调试历史
 
-每次运行都会在 `~/.local/state/ada/history/<时间戳>_<id>.json`（XDG state 目录）写入一份 JSON 记录，包含：用户输入、模型与接口地址、每次模型请求/响应及耗时、每条 `ncm-cli` 命令的完整参数与输出、最终回复、异常堆栈和最终消息记录。API Key 不会写入。
+每次运行都会在 `~/.local/state/ada/history/<时间戳>_<id>.json`（XDG state 目录）写入一份 JSON 记录，包含：用户输入、模型与接口地址、每次模型请求/响应及耗时、每条音乐命令的参数与输出、最终回复、异常堆栈和最终消息记录。API Key 和 cookie 不会写入。
 
 每次运行是独立的：新的调用不会自动继承上一次对话。如果想让 Ada 改正上次的错误，直接在话里说明并让它查历史，例如：
 
@@ -110,13 +158,13 @@ jq '{status, user_input, reply, events: [.events[] | {type, step, command, durat
 
 ## 安全边界
 
-为防止模型误操作，Ada 拒绝执行以下 `ncm-cli` 命令：
+Ada 只执行内置后端实现的安全命令；以下 `ncm-cli` 风格命令被拒绝，避免模型误改账号/配置、发布内容、上传文件或消耗 AI 写歌额度：
 
 - 账户与配置：`login`、`logout`、`configure`、`upgrade`、`config`、`diag`
 - 上传与 AI 写歌：`cloudupload`、`cloud`、`aisong`
-- 公开发布：`comment post/reply`、`note publish/delete`、`podcast voiceUpload/voicelistCreate/voicelistEdit/voiceUpdate`
+- 评论/笔记/播客等发布类命令在内置后端中未实现。
 
-播放控制（`play`、`pause`、`resume`、`stop`、`next`、`prev`、`seek`、`volume`、`state`、`queue`）不会附加 `--userInput`，其余允许的命令会自动追加 `--userInput "<用户原话>"`。
+播放状态由本地 Unix socket 守护进程管理（`~/.local/state/ada/player.sock`，权限 `600`），通信内容为纯 JSON，不调用 shell。
 
 ## 开发
 

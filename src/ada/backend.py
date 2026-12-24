@@ -1,0 +1,400 @@
+"""Built-in music backend: NeteaseCloudMusicApiEnhanced/api-enhanced + cookie login.
+
+Ada no longer calls the external ncm-cli binary. Instead it runs a local
+api-enhanced server (installed on demand) that speaks the NetEase app protocol,
+so VIP / licensed tracks match what the phone app can play.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import paths
+
+API_PACKAGE = os.environ.get("ADA_API_PACKAGE", "@neteasecloudmusicapienhanced/api@4.42.0")
+DEFAULT_PORT = 39001
+MIN_NODE_MAJOR = 22
+ALLOWED_CODES = (200, 801, 802, 803, 800)
+
+
+class BackendError(Exception):
+    pass
+
+
+# ───────────────────────── paths / config ─────────────────────────
+
+
+def api_dir() -> Path:
+    override = os.environ.get("ADA_API_DIR")
+    return Path(override).expanduser() if override else paths.data_dir() / "api-enhanced"
+
+
+def api_port() -> int:
+    raw = os.environ.get("ADA_API_PORT")
+    if raw:
+        try:
+            return int(raw)
+        except ValueError as exc:
+            raise BackendError(f"ADA_API_PORT 必须是数字: {raw!r}") from exc
+    return DEFAULT_PORT
+
+
+def api_base() -> str:
+    override = os.environ.get("ADA_API_URL")
+    if override:
+        return override.rstrip("/")
+    return f"http://127.0.0.1:{api_port()}"
+
+
+def cookie_path() -> Path:
+    return paths.state_dir() / "music_cookie"
+
+
+def cookie() -> str:
+    env = os.environ.get("ADA_MUSIC_COOKIE")
+    if env and env.strip():
+        return env.strip()
+    try:
+        return cookie_path().read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def save_cookie(value: str) -> None:
+    path = cookie_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(value.strip() + "\n", encoding="utf-8")
+    os.chmod(path, 0o600)
+
+
+def clear_cookie() -> None:
+    try:
+        cookie_path().unlink()
+    except OSError:
+        pass
+
+
+def quality() -> str:
+    return os.environ.get("ADA_QUALITY", "exhigh")
+
+
+# ───────────────────────── api-enhanced server ─────────────────────────
+
+
+def _app_js(directory: Path) -> Path:
+    return directory / "node_modules" / "@neteasecloudmusicapienhanced" / "api" / "app.js"
+
+
+def _node() -> str:
+    node = os.environ.get("ADA_NODE") or shutil.which("node")
+    if not node:
+        raise BackendError("未找到 node：内置音乐后端需要 Node.js >= 22")
+    try:
+        version = subprocess.run([node, "--version"], capture_output=True, text=True, timeout=5).stdout.strip()
+        major = int(version.lstrip("v").split(".")[0])
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise BackendError(f"无法检测 Node.js 版本: {exc}") from exc
+    if major < MIN_NODE_MAJOR:
+        raise BackendError(f"内置音乐后端需要 Node.js >= {MIN_NODE_MAJOR}（当前 {version}）")
+    return node
+
+
+def _ping() -> bool:
+    try:
+        with urllib.request.urlopen(f"{api_base()}/inner/version", timeout=1.5) as resp:
+            return resp.status == 200
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+
+
+def _install(directory: Path) -> Path:
+    app = _app_js(directory)
+    if app.exists():
+        return app
+    npm = os.environ.get("ADA_NPM") or shutil.which("npm")
+    if not npm:
+        raise BackendError("未找到 npm：首次运行需要安装内置音乐后端（@neteasecloudmusicapienhanced/api）")
+    print(f"首次运行：正在安装内置音乐后端 {API_PACKAGE} 到 {directory} ...", file=sys.stderr, flush=True)
+    directory.mkdir(parents=True, exist_ok=True)
+    proc = subprocess.run(
+        [npm, "install", "--prefix", str(directory), "--no-audit", "--no-fund", API_PACKAGE],
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    if not app.exists():
+        detail = (proc.stderr or proc.stdout or "").strip()[-800:]
+        raise BackendError(f"内置音乐后端安装失败（exit={proc.returncode}）: {detail}")
+    return app
+
+
+def ensure_server() -> None:
+    if os.environ.get("ADA_API_URL"):
+        return
+    if _ping():
+        return
+    app = _install(api_dir())
+    node = _node()
+    log_path = paths.state_dir() / "backend.log"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log = log_path.open("a", encoding="utf-8")
+    subprocess.Popen(
+        [node, str(app)],
+        cwd=str(app.parent),
+        stdin=subprocess.DEVNULL,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        env={**os.environ, "PORT": str(api_port()), "HOST": "127.0.0.1"},
+    )
+    log.close()
+    for _ in range(150):
+        time.sleep(0.2)
+        if _ping():
+            return
+    tail = ""
+    try:
+        tail = log_path.read_text(encoding="utf-8", errors="replace")[-800:]
+    except OSError:
+        pass
+    raise BackendError(f"内置音乐后端启动超时（日志 {log_path}）{tail}")
+
+
+def api(path: str, **params) -> dict:
+    ensure_server()
+    params = {k: v for k, v in params.items() if v is not None}
+    for k, v in list(params.items()):
+        if isinstance(v, bool):
+            params[k] = "true" if v else "false"
+    params["_t"] = str(time.time_ns())
+    query = urllib.parse.urlencode(params, doseq=True)
+    url = f"{api_base()}{path}" + (f"?{query}" if query else "")
+    headers = {"User-Agent": "ada-music/0.1"}
+    ck = cookie()
+    if ck:
+        headers["Cookie"] = ck
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as resp:
+            data = json.load(resp)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read()[:300].decode("utf-8", "replace")
+        raise BackendError(f"内置音乐后端 {path} → HTTP {exc.code}: {detail}") from exc
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise BackendError(f"内置音乐后端不可达: {exc}") from exc
+    code = data.get("code")
+    if code == 301:
+        raise BackendError("内置音乐后端未登录，请先运行 ada --login")
+    if code is not None and code not in ALLOWED_CODES:
+        message = data.get("message") or data.get("msg") or ""
+        raise BackendError(f"内置音乐后端 {path} → code={code} {message}".strip())
+    return data
+
+
+# ───────────────────────── account / login ─────────────────────────
+
+
+def account() -> dict:
+    d = api("/user/account")
+    data = d.get("data") if isinstance(d.get("data"), dict) else {}
+    acc = d.get("account") or data.get("account")
+    prof = d.get("profile") or data.get("profile") or {}
+    if not isinstance(acc, dict) or not acc.get("id"):
+        return {"logged_in": False}
+    return {
+        "logged_in": True,
+        "uid": acc.get("id"),
+        "nickname": prof.get("nickname"),
+        "avatar": prof.get("avatarUrl"),
+        "vipType": acc.get("vipType"),
+    }
+
+
+def qr_start() -> dict:
+    key = (api("/login/qr/key").get("data") or {}).get("unikey")
+    if not key:
+        raise BackendError("无法获取登录二维码 key")
+    data = api("/login/qr/create", key=key, qrimg="true", qrurl="true").get("data") or {}
+    url = data.get("qrurl") or ""
+    img = data.get("qrimg") or ""
+    png_path = None
+    if img and "," in img:
+        try:
+            png_path = paths.state_dir() / "login_qr.png"
+            png_path.parent.mkdir(parents=True, exist_ok=True)
+            png_path.write_bytes(base64.b64decode(img.split(",", 1)[1]))
+            os.chmod(png_path, 0o600)
+        except (ValueError, OSError):
+            png_path = None
+    return {"key": key, "url": url, "png": str(png_path) if png_path else None}
+
+
+def qr_check(key: str) -> dict:
+    d = api("/login/qr/check", key=key)
+    code = d.get("code")
+    if code == 803:
+        if d.get("cookie"):
+            save_cookie(d["cookie"])
+        return {"status": "ok", "message": d.get("message") or "登录成功"}
+    if code == 800:
+        return {"status": "expired", "message": "二维码已过期"}
+    if code == 802:
+        return {"status": "scanned", "message": "已扫码，请在手机上确认"}
+    return {"status": "waiting", "message": d.get("message") or "等待扫码"}
+
+
+def logout() -> dict:
+    clear_cookie()
+    return {"success": True, "message": "已删除本地登录 cookie"}
+
+
+# ───────────────────────── catalog helpers ─────────────────────────
+
+
+def _date(ms):
+    if not isinstance(ms, (int, float)):
+        return None
+    try:
+        return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def default_cover(song: dict) -> str:
+    al = song.get("al") or song.get("album") or {}
+    return al.get("picUrl") if isinstance(al, dict) else ""
+
+
+def row(song: dict, privilege: dict | None = None) -> dict:
+    ar = song.get("ar") or song.get("artists") or []
+    artists = [a.get("name") for a in ar if isinstance(a, dict) and a.get("name")]
+    al = song.get("al") or song.get("album") or {}
+    album = al.get("name") if isinstance(al, dict) else song.get("albumName")
+    sid = song.get("id")
+    pl = (privilege or {}).get("plLevel")
+    playable = True if privilege is None else pl not in (None, "", "none")
+    if privilege is not None and privilege.get("st") not in (None, 0):
+        playable = False
+    return {
+        "id": sid,
+        "originalId": sid,
+        "name": song.get("name"),
+        "artist": ", ".join(artists),
+        "artists": artists,
+        "album": album,
+        "duration": song.get("dt") or song.get("duration") or 0,
+        "cover": default_cover(song),
+        "playable": bool(playable),
+        "br": pl,
+        "fee": (privilege or {}).get("fee", song.get("fee")),
+        "vip": (privilege or {}).get("fee", song.get("fee")) == 1,
+    }
+
+
+def song_from_row(row_data: dict) -> dict:
+    """Convert a stored player row back to a song-like dict."""
+    return {
+        "id": row_data.get("id"),
+        "name": row_data.get("name"),
+        "ar": [{"name": name} for name in (row_data.get("artists") or [])],
+        "al": {"name": row_data.get("album"), "picUrl": row_data.get("cover")},
+        "dt": row_data.get("duration") or 0,
+    }
+
+
+def detail(ids: list) -> tuple[list, list]:
+    ids = [str(i) for i in ids if i]
+    if not ids:
+        return [], []
+    d = api("/song/detail", ids=",".join(ids))
+    return d.get("songs") or [], d.get("privileges") or []
+
+
+def rows(songs: list, privileges: list | None = None) -> list:
+    if privileges is None:
+        if songs:
+            _, privileges = detail([s.get("id") for s in songs])
+        else:
+            privileges = []
+    by_id = {p.get("id"): p for p in (privileges or []) if isinstance(p, dict)}
+    return [row(s, by_id.get(s.get("id"))) for s in songs if isinstance(s, dict)]
+
+
+def song_by_id(sid) -> dict:
+    songs, privileges = detail([sid])
+    if not songs:
+        raise BackendError(f"歌曲不存在: {sid}")
+    return row(songs[0], privileges[0] if privileges else None)
+
+
+def search_raw(keyword: str, kind: int, limit: int = 30) -> dict:
+    d = api("/search", keywords=keyword, type=kind, limit=limit)
+    return d.get("result") or {}
+
+
+def playlist_songs(pid, limit: int = 1000) -> list:
+    d = api("/playlist/track/all", id=pid, limit=limit, offset=0)
+    songs = d.get("songs") or []
+    privs = d.get("privileges") or None
+    return rows(songs, privs)
+
+
+def playlist_detail(pid) -> dict:
+    return api("/playlist/detail", id=pid).get("playlist") or {}
+
+
+def album_info(aid) -> dict:
+    d = api("/album", id=aid)
+    return {"album": d.get("album") or {}, "songs": d.get("songs") or []}
+
+
+def stream_url(sid) -> dict:
+    d = api("/song/url/v1", id=sid, level=quality())
+    items = d.get("data") or []
+    item = items[0] if items else {}
+    if not item.get("url"):
+        raise BackendError("这首歌曲暂无音源或暂无播放权限（可能需要登录、会员，或开放平台无授权）")
+    return item
+
+
+def lyrics(sid) -> dict:
+    d = api("/lyric", id=sid)
+    return {
+        "songId": sid,
+        "lrc": (d.get("lrc") or {}).get("lyric") or "",
+        "translated": (d.get("tlyric") or {}).get("lyric") or "",
+    }
+
+
+def like(sid, liked: bool) -> dict:
+    api("/like", id=sid, like="true" if liked else "false")
+    return {"success": True, "message": "已红心" if liked else "已取消红心"}
+
+
+def user_playlists(uid) -> list:
+    d = api("/user/playlist", uid=uid, limit=100)
+    return d.get("playlist") or []
+
+
+def playlist_row(pl: dict) -> dict:
+    pid = pl.get("id")
+    creator = pl.get("creator") or {}
+    return {
+        "id": pid,
+        "originalId": pid,
+        "name": pl.get("name"),
+        "creator": creator.get("nickname") if isinstance(creator, dict) else None,
+        "trackCount": pl.get("trackCount"),
+        "playCount": pl.get("playCount"),
+        "url": f"https://music.163.com/#/playlist?id={pid}",
+    }
