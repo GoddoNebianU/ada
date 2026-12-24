@@ -1,0 +1,20 @@
+[project]
+name = "ada"
+version = "0.1.0"
+description = "A fast, minimal AI agent CLI for operating ncm-cli"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Ada contributors" }]
+dependencies = []
+
+[project.scripts]
+ada = "ada.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ada"]

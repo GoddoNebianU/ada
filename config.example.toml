@@ -1,0 +1,9 @@
+# 复制到 ~/.config/ada/config.toml 并按需修改（不要提交真实密钥）。
+# 所有项都可以用环境变量覆盖：
+#   ADA_API_KEY / OPENCODE_API_KEY, ADA_BASE_URL, ADA_MODEL, ADA_EFFORT, ADA_TIMEOUT
+
+api_key = "oc_sk_..."
+base_url = "https://opencode.ai/inference/go/openai/v1"
+model = "deepseek-v4.1-flash"
+effort = "none"
+timeout = 60
