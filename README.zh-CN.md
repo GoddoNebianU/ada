@@ -80,9 +80,24 @@ ada "切歌"
 - 只依赖 Python 标准库，无第三方运行时依赖，启动快。
 - 系统提示词精简固定，并持久化 `x-opencode-session` 以复用提示缓存。
 - 默认关闭推理（`effort = "none"`）。
-- `ncm-cli` 搜索返回的 JSON 会压缩为关键字段（最多 15 条），避免模型读取 30 条冗长记录。
-- 单次请求最多 `8` 步工具循环；工具输出超过 12000 字符会截断。
+- `ncm-cli` 搜索返回的 JSON 会压缩为关键字段（歌曲最多 15 条；专辑/歌单/艺人保留日期、曲目数等，最多 5 条），避免模型读取 30 条冗长记录。
+- 判断“最新”时按专辑 `publishDate` 降序并检查 `visible`，不依赖搜索默认排序。
+- 单次请求最多 `12` 步工具循环；工具输出超过 12000 字符会截断。
 - 如需更低延迟，可把 `model` 换成服务商提供的更快变体（OpenCode Go 示例提供 `deepseek-v4.1-flash-fast`）。
+
+## 调试历史
+
+每次运行都会在 `~/.local/state/ada/history/<时间戳>_<id>.json`（XDG state 目录）写入一份 JSON 记录，包含：用户输入、模型与接口地址、每次模型请求/响应及耗时、每条 `ncm-cli` 命令的完整参数与输出、最终回复、异常堆栈和最终消息记录。API Key 不会写入。
+
+```bash
+ls -lt ~/.local/state/ada/history | head
+jq '{status, user_input, reply, events: [.events[] | {type, step, command, duration_ms, error}]}' \
+  ~/.local/state/ada/history/$(ls -t ~/.local/state/ada/history | head -1)
+```
+
+- 只保留最近 200 次运行，更旧的会自动清理。
+- 可用 `ADA_HISTORY_DIR` 修改目录。
+- 设置 `ADA_NO_HISTORY=1` 可完全关闭历史记录。
 
 ## 安全边界
 

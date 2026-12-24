@@ -80,9 +80,24 @@ Choices made for speed:
 - Standard library only; no third-party runtime dependencies, so startup is fast.
 - Compact fixed system prompt and a persisted `x-opencode-session` for prompt-cache reuse.
 - Reasoning disabled by default (`effort = "none"`).
-- `ncm-cli` search JSON is condensed to the fields that matter (top 15 records), so the model does not ingest 30+ verbose records.
-- At most `8` tool-loop steps per request; tool output over 12,000 characters is truncated.
+- `ncm-cli` search JSON is condensed to the fields that matter (top 15 songs; top 5 albums/playlists/artists with dates and counts), so the model does not ingest 30+ verbose records.
+- “Latest” requests sort albums by `publishDate` and check `visible` instead of trusting search relevance order.
+- At most `12` tool-loop steps per request; tool output over 12,000 characters is truncated.
 - For even lower latency, point `model` at a faster variant from your provider (the OpenCode Go example offers `deepseek-v4.1-flash-fast`).
+
+## Debugging history
+
+Every run writes a JSON record to `~/.local/state/ada/history/<timestamp>_<id>.json` (XDG state dir). The file contains the user input, model and endpoint, each model request/response with latency, each `ncm-cli` command with its exact argv and output, the final reply, errors with tracebacks, and the final message transcript. API keys are never written.
+
+```bash
+ls -lt ~/.local/state/ada/history | head
+jq '{status, user_input, reply, events: [.events[] | {type, step, command, duration_ms, error}]}' \
+  ~/.local/state/ada/history/$(ls -t ~/.local/state/ada/history | head -1)
+```
+
+- Keep the newest 200 runs; older files are pruned automatically.
+- Override the directory with `ADA_HISTORY_DIR`.
+- Disable history entirely with `ADA_NO_HISTORY=1`.
 
 ## Safety boundary
 

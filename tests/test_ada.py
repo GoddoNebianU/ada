@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ada import agent, cli, config, ncm
+from ada import agent, cli, config, history, ncm
 
 
 class ValidateTests(unittest.TestCase):
@@ -95,6 +95,83 @@ class RunTests(unittest.TestCase):
         self.assertNotIn("jumpUrl", rec)
         self.assertNotIn("coverImgUrl", rec)
 
+    def test_condenses_album_and_track_lists(self):
+        album_payload = {
+            "code": 200,
+            "data": {
+                "recordCount": 1,
+                "records": [
+                    {
+                        "originalId": 410146610,
+                        "id": "E2DA0D2E3D7B4611FBAF046A2E428B19",
+                        "name": "任天堂",
+                        "publishTime": 1795104000000,
+                        "company": "G Nation Limited",
+                        "artists": [{"name": "G.E.M.邓紫棋", "id": "X"}],
+                        "coverImgUrl": "http://example/cover.jpg",
+                    }
+                ],
+            },
+        }
+        result, _ = self._run(["search", "album", "--keyword", "邓紫棋"], stdout=json.dumps(album_payload))
+        rec = json.loads(result.split("\n", 1)[1])["records"][0]
+        self.assertEqual(rec["publishDate"], "2026-11-19")
+        self.assertEqual(rec["artists"], ["G.E.M.邓紫棋"])
+        self.assertNotIn("coverImgUrl", rec)
+
+        tracks_payload = {
+            "code": 200,
+            "data": [
+                {
+                    "originalId": 3461983295,
+                    "id": "56DC8AB919731F211EE3BFEE99F1206B",
+                    "name": "任天堂",
+                    "duration": 213515,
+                    "visible": False,
+                    "artists": [{"name": "G.E.M.邓紫棋"}],
+                    "album": {"name": "任天堂"},
+                    "jumpUrl": "orpheus://song/3461983295",
+                }
+            ],
+        }
+        result, _ = self._run(["album", "tracks", "--albumId", "X"], stdout=json.dumps(tracks_payload))
+        rec = json.loads(result.split("\n", 1)[1])["records"][0]
+        self.assertEqual(rec["originalId"], 3461983295)
+        self.assertFalse(rec["visible"])
+        self.assertEqual(rec["durationSec"], 214)
+
+    def test_condenses_search_all_sections(self):
+        payload = {
+            "code": 200,
+            "data": {
+                "songs": [
+                    {
+                        "originalId": 1,
+                        "id": "A",
+                        "name": "s",
+                        "duration": 1000,
+                        "visible": True,
+                        "artists": [{"name": "a"}],
+                        "album": {"name": "al"},
+                    }
+                ],
+                "albums": [
+                    {"originalId": 2, "id": "B", "name": "al", "publishTime": 0, "artists": [], "coverImgUrl": "x"}
+                ],
+                "artists": [{"originalId": 3, "id": "C", "name": "ar", "musicSize": 10, "coverImgUrl": "x"}],
+                "playlists": [
+                    {"originalId": 4, "id": "D", "name": "pl", "trackCount": 5, "creatorNickName": "c", "playCount": 9}
+                ],
+            },
+        }
+        result, _ = self._run(["search", "all", "--keyword", "x"], stdout=json.dumps(payload))
+        data = json.loads(result.split("\n", 1)[1])
+        self.assertEqual(data["songs"][0]["name"], "s")
+        self.assertEqual(data["albums"][0]["publishDate"], "1970-01-01")
+        self.assertEqual(data["artists"][0]["musicSize"], 10)
+        self.assertEqual(data["playlists"][0]["trackCount"], 5)
+        self.assertNotIn("coverImgUrl", result)
+
     def test_includes_stderr(self):
         result, _ = self._run(["state"], stdout="", stderr="boom", returncode=1)
         self.assertIn("exit=1", result)
@@ -150,8 +227,59 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.timeout, 12.0)
 
 
+class HistoryTests(unittest.TestCase):
+    def _cfg(self):
+        return config.Config(
+            api_key="SECRET-KEY",
+            base_url="https://example.test/v1",
+            model="m",
+            effort="none",
+            timeout=5,
+        )
+
+    def test_disabled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"ADA_HISTORY_DIR": tmp, "ADA_NO_HISTORY": "1"}):
+                rec = history.start("切歌", self._cfg())
+                rec.event("x", a=1)
+                rec.finish("ok", 1.0)
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_records_run_without_api_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"ADA_HISTORY_DIR": tmp, "ADA_NO_HISTORY": ""}
+            with mock.patch.dict(os.environ, env):
+                rec = history.start("切歌", self._cfg())
+                rec.event("model_request", step=0, messages=[])
+                rec.finish("ok", 12.3, reply="已切歌")
+            files = list(Path(tmp).glob("*.json"))
+            self.assertEqual(len(files), 1)
+            raw = files[0].read_text(encoding="utf-8")
+            self.assertNotIn("SECRET-KEY", raw)
+            self.assertNotIn("api_key", raw)
+            data = json.loads(raw)
+            self.assertEqual(data["status"], "ok")
+            self.assertEqual(data["user_input"], "切歌")
+            self.assertEqual(data["reply"], "已切歌")
+            self.assertEqual(len(data["events"]), 1)
+
+    def test_prunes_old_runs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for i in range(history.MAX_RUNS + 4):
+                (root / f"{i:05d}.json").write_text("{}", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"ADA_HISTORY_DIR": tmp, "ADA_NO_HISTORY": ""}):
+                history.start("切歌", self._cfg())
+            files = sorted(root.glob("*.json"))
+            self.assertEqual(len(files), history.MAX_RUNS)
+            self.assertFalse((root / "00000.json").exists())
+
+
 class AgentTests(unittest.TestCase):
     def setUp(self):
+        self.env = mock.patch.dict(os.environ, {"ADA_NO_HISTORY": "1"})
+        self.env.start()
+        self.addCleanup(self.env.stop)
         self.cfg = config.Config(
             api_key="k",
             base_url="https://example.test/v1",
@@ -235,6 +363,102 @@ class AgentTests(unittest.TestCase):
         with mock.patch.object(agent, "chat", return_value={"choices": []}):
             with self.assertRaises(agent.AgentError):
                 agent.run_agent(self.cfg, "切歌")
+
+    def test_writes_history_with_events_and_transcript(self):
+        responses = [
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "type": "function",
+                                    "function": {"name": "run_ncm", "arguments": '{"args":["next"]}'},
+                                }
+                            ],
+                        }
+                    }
+                ]
+            },
+            {"choices": [{"message": {"content": "已切歌"}}]},
+        ]
+        cfg = config.Config(
+            api_key="SECRET-KEY",
+            base_url="https://example.test/v1",
+            model="m",
+            effort="none",
+            timeout=5,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"ADA_HISTORY_DIR": tmp, "ADA_NO_HISTORY": ""}
+            with mock.patch.dict(os.environ, env), mock.patch.object(
+                agent, "chat", side_effect=responses
+            ), mock.patch.object(ncm, "run", return_value="exit=0\n正在切换到下一首"):
+                reply = agent.run_agent(cfg, "切歌")
+            self.assertEqual(reply, "已切歌")
+            files = list(Path(tmp).glob("*.json"))
+            self.assertEqual(len(files), 1)
+            raw = files[0].read_text(encoding="utf-8")
+            self.assertNotIn("SECRET-KEY", raw)
+            data = json.loads(raw)
+        self.assertEqual(data["status"], "ok")
+        self.assertEqual(data["reply"], "已切歌")
+        types = [e["type"] for e in data["events"]]
+        self.assertEqual(types, ["model_request", "model_response", "tool_call", "model_request", "model_response"])
+        tool_event = data["events"][2]
+        self.assertEqual(tool_event["command"], ["ncm-cli", "next"])
+        self.assertEqual(tool_event["output"], "exit=0\n正在切换到下一首")
+        self.assertIsInstance(tool_event["duration_ms"], float)
+        self.assertEqual(data["transcript"][-1]["content"], "已切歌")
+
+    def test_repeat_guard_stops_identical_commands(self):
+        def tool_response(args):
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_x",
+                                    "type": "function",
+                                    "function": {"name": "run_ncm", "arguments": json.dumps({"args": args})},
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+
+        snapshots = []
+
+        def fake_chat(cfg, messages):
+            snapshots.append([dict(m) for m in messages])
+            return tool_response(["state"])
+
+        with mock.patch.object(agent, "chat", side_effect=fake_chat), mock.patch.object(
+            ncm, "run", return_value="exit=0\nok"
+        ) as run:
+            with self.assertRaises(agent.AgentError):
+                agent.run_agent(self.cfg, "状态")
+        self.assertEqual(run.call_count, agent.MAX_REPEATS)
+        self.assertIn("重复", snapshots[3][-1]["content"])
+        self.assertEqual(len(snapshots), agent.MAX_STEPS)
+
+    def test_history_records_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"ADA_HISTORY_DIR": tmp, "ADA_NO_HISTORY": ""}
+            with mock.patch.dict(os.environ, env), mock.patch.object(
+                agent, "chat", side_effect=agent.AgentError("boom")
+            ):
+                with self.assertRaises(agent.AgentError):
+                    agent.run_agent(self.cfg, "切歌")
+            data = json.loads(next(Path(tmp).glob("*.json")).read_text(encoding="utf-8"))
+        self.assertEqual(data["status"], "error")
+        self.assertIn("boom", data["error"])
+        self.assertTrue(data["traceback"])
 
     def test_endpoint_normalization(self):
         self.assertEqual(agent.endpoint("https://x/v1"), "https://x/v1/chat/completions")
