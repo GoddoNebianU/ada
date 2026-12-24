@@ -33,6 +33,7 @@ SYSTEM_PROMPT = """你是 Ada，用来操作网易云音乐命令行工具 ncm-c
 10. 如果 ncm-cli 返回未登录，告诉用户先运行 ncm-cli login；如果返回“请求总量超限”，直接把原因告诉用户，不要重试。
 11. 只根据工具返回的内容回答，不要编造歌曲、ID 或执行结果。
 12. 不要调用 ncm-cli 的登录/登出/配置/升级/网盘上传/评论发布/笔记发布/播客发布/AI 写歌等命令。
+13. 每次运行不自动继承上一次对话。用户说“上次/刚才错了/重试/改正/为什么失败”时，先用 read_history 查看最近运行记录（默认最近 5 次，不含本次），根据里面的命令和输出修正后再执行。如果返回的记录不够（例如返回了无关的旧记录），可增大 limit 或按 run_id 查看详情；不要因为只看到 1 条就断定没有更早的历史。
 """
 
 TOOLS = [
@@ -53,7 +54,27 @@ TOOLS = [
                 "required": ["args"],
             },
         },
-    }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_history",
+            "description": "读取 ada 之前的运行历史记录，用于排查错误或按上次结果修正。不传参数返回最近几次运行摘要，传 run_id 返回该次运行详情。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {
+                        "type": "integer",
+                        "description": "返回最近几条运行摘要，默认 5，最大 10",
+                    },
+                    "run_id": {
+                        "type": "string",
+                        "description": "指定运行记录的 id，返回该次运行的详细事件",
+                    },
+                },
+            },
+        },
+    },
 ]
 
 MAX_STEPS = 12
@@ -183,35 +204,53 @@ def run_agent(config: Config, user_text: str) -> str:
             for call in tool_calls:
                 call_id = call.get("id", "")
                 fn = call.get("function") or {}
+                name = fn.get("name") or ""
                 raw_args = fn.get("arguments")
                 tool_started = time.monotonic()
                 parsed = None
                 command = None
                 try:
                     parsed = json.loads(raw_args or "{}")
-                    if not isinstance(parsed, dict) or "args" not in parsed:
-                        raise ncm.NcmError("工具参数必须是 {\"args\": [...]}")
-                    key = json.dumps(parsed["args"], ensure_ascii=False, sort_keys=True)
-                    seen_calls[key] = seen_calls.get(key, 0) + 1
-                    if seen_calls[key] > MAX_REPEATS:
-                        raise ncm.NcmError("同一命令已重复执行多次，请停止重试，换一种做法或直接回复用户")
-                    command = ncm.build_command(parsed["args"], user_text)
-                    result = ncm.run(parsed["args"], user_text, timeout=config.timeout)
-                    recorder.event(
-                        "tool_call",
-                        step=step,
-                        call_id=call_id,
-                        raw_arguments=raw_args,
-                        args=parsed,
-                        command=command,
-                        duration_ms=round((time.monotonic() - tool_started) * 1000, 1),
-                        output=result,
-                    )
+                    if not isinstance(parsed, dict):
+                        raise ncm.NcmError("工具参数必须是 JSON 对象")
+                    if name == "run_ncm":
+                        if "args" not in parsed:
+                            raise ncm.NcmError("工具参数必须是 {\"args\": [...]}")
+                        key = json.dumps(parsed["args"], ensure_ascii=False, sort_keys=True)
+                        seen_calls[key] = seen_calls.get(key, 0) + 1
+                        if seen_calls[key] > MAX_REPEATS:
+                            raise ncm.NcmError("同一命令已重复执行多次，请停止重试，换一种做法或直接回复用户")
+                        command = ncm.build_command(parsed["args"], user_text)
+                        result = ncm.run(parsed["args"], user_text, timeout=config.timeout)
+                    elif name == "read_history":
+                        limit = parsed.get("limit", 5)
+                        run_id = parsed.get("run_id")
+                        if limit is not None and (not isinstance(limit, int) or isinstance(limit, bool)):
+                            raise ncm.NcmError("limit 必须是整数")
+                        if run_id is not None and not isinstance(run_id, str):
+                            raise ncm.NcmError("run_id 必须是字符串")
+                        current_id = recorder.data.get("id") if recorder.data else None
+                        result = history.read_history(limit=limit or 5, run_id=run_id, exclude_id=current_id)
+                    else:
+                        raise ncm.NcmError(f"未知工具: {name}")
+                    event = {
+                        "step": step,
+                        "call_id": call_id,
+                        "tool": name,
+                        "raw_arguments": raw_args,
+                        "args": parsed,
+                        "duration_ms": round((time.monotonic() - tool_started) * 1000, 1),
+                        "output": result,
+                    }
+                    if command is not None:
+                        event["command"] = command
+                    recorder.event("tool_call", **event)
                 except (json.JSONDecodeError, ncm.NcmError) as exc:
                     recorder.event(
                         "tool_call",
                         step=step,
                         call_id=call_id,
+                        tool=name,
                         raw_arguments=raw_args,
                         args=parsed,
                         command=command,

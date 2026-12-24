@@ -71,7 +71,7 @@ ada "skip"
 ## How it works
 
 1. Sends your sentence and a compact `ncm-cli` usage guide to the model.
-2. The model chooses a `ncm-cli` command through the single tool `run_ncm`.
+2. The model chooses a `ncm-cli` command through `run_ncm`; a second tool `read_history` lets it inspect earlier ada runs when you ask it to fix or retry something.
 3. Ada validates and runs it (automatically appending `--userInput` to non-playback commands), then hands the output back to the model.
 4. The model summarizes the result in natural language, including `music.163.com` links with plain numeric IDs when useful.
 
@@ -88,6 +88,15 @@ Choices made for speed:
 ## Debugging history
 
 Every run writes a JSON record to `~/.local/state/ada/history/<timestamp>_<id>.json` (XDG state dir). The file contains the user input, model and endpoint, each model request/response with latency, each `ncm-cli` command with its exact argv and output, the final reply, errors with tracebacks, and the final message transcript. API keys are never written.
+
+Runs are independent: a new invocation does not automatically inherit the previous conversation. To have Ada correct an earlier mistake, mention it and ask it to check history, for example:
+
+```bash
+ada "上次切歌的结果不对，查看历史记录后改正"
+ada "刚才为什么超过最大步数？查看上一次运行记录"
+```
+
+The model then calls `read_history` (recent run summaries, or full details for a specific `run_id`) and uses those commands and outputs in its reply. `read_history` only reads Ada's own history directory, and honors `ADA_NO_HISTORY`.
 
 ```bash
 ls -lt ~/.local/state/ada/history | head

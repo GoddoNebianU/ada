@@ -263,6 +263,70 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual(data["reply"], "已切歌")
             self.assertEqual(len(data["events"]), 1)
 
+    def test_read_history_summary_and_detail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"ADA_HISTORY_DIR": tmp, "ADA_NO_HISTORY": ""}
+            with mock.patch.dict(os.environ, env):
+                rec = history.start("切歌", self._cfg())
+                run_id = rec.path.stem
+                rec.event(
+                    "tool_call",
+                    tool="run_ncm",
+                    step=0,
+                    command=["ncm-cli", "next"],
+                    output="exit=0\nok",
+                    duration_ms=5.0,
+                )
+                rec.event(
+                    "model_response",
+                    step=0,
+                    response={"choices": [{"message": {"content": "已切歌"}}]},
+                    duration_ms=10.0,
+                )
+                rec.finish("ok", 20.0, reply="已切歌")
+                rec2 = history.start("搜索", self._cfg())
+                rec2.finish("error", 5.0, error="AgentError: boom", traceback="trace")
+
+                data = json.loads(history.read_history(limit=5))
+                self.assertEqual(len(data["runs"]), 2)
+                newest = data["runs"][0]
+                self.assertEqual(newest["user_input"], "搜索")
+                self.assertEqual(newest["status"], "error")
+                self.assertEqual(newest["error"], "AgentError: boom")
+                older = data["runs"][1]
+                self.assertEqual(older["id"], run_id)
+                self.assertEqual(older["reply"], "已切歌")
+                self.assertEqual(older["steps"][0]["command"], ["ncm-cli", "next"])
+
+                detail = json.loads(history.read_history(run_id=run_id))
+                run = detail["run"]
+                self.assertEqual(run["status"], "ok")
+                self.assertEqual(run["events"][0]["type"], "tool_call")
+                self.assertEqual(run["events"][0]["output"], "exit=0\nok")
+                self.assertEqual(run["events"][1]["content"], "已切歌")
+
+                bad = json.loads(history.read_history(run_id="../etc/passwd"))
+                self.assertIn("error", bad)
+                missing = json.loads(history.read_history(run_id="nope"))
+                self.assertIn("error", missing)
+
+    def test_read_history_excludes_current_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"ADA_HISTORY_DIR": tmp, "ADA_NO_HISTORY": ""}
+            with mock.patch.dict(os.environ, env):
+                older = history.start("旧请求", self._cfg())
+                older.finish("ok", 1.0, reply="旧回复")
+                current = history.start("当前请求", self._cfg())
+                current_id = current.path.stem
+                data = json.loads(history.read_history(limit=1, exclude_id=current_id))
+            self.assertEqual(len(data["runs"]), 1)
+            self.assertEqual(data["runs"][0]["user_input"], "旧请求")
+
+    def test_read_history_disabled(self):
+        with mock.patch.dict(os.environ, {"ADA_NO_HISTORY": "1"}):
+            data = json.loads(history.read_history())
+        self.assertIn("error", data)
+
     def test_prunes_old_runs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -446,6 +510,40 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(run.call_count, agent.MAX_REPEATS)
         self.assertIn("重复", snapshots[3][-1]["content"])
         self.assertEqual(len(snapshots), agent.MAX_STEPS)
+
+    def test_read_history_tool_route(self):
+        responses = [
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_h",
+                                    "type": "function",
+                                    "function": {"name": "read_history", "arguments": '{"limit": 1}'},
+                                }
+                            ],
+                        }
+                    }
+                ]
+            },
+            {"choices": [{"message": {"content": "上次记录了切歌"}}]},
+        ]
+        snapshots = []
+
+        def fake_chat(cfg, messages):
+            snapshots.append([dict(m) for m in messages])
+            return responses[len(snapshots) - 1]
+
+        with mock.patch.object(agent, "chat", side_effect=fake_chat), mock.patch.object(
+            history, "read_history", return_value='{"runs":[{"error":"boom"}]}'
+        ) as read:
+            reply = agent.run_agent(self.cfg, "上次为什么失败")
+        self.assertEqual(reply, "上次记录了切歌")
+        read.assert_called_once_with(limit=1, run_id=None, exclude_id=None)
+        self.assertIn("boom", snapshots[1][-1]["content"])
 
     def test_history_records_error(self):
         with tempfile.TemporaryDirectory() as tmp:

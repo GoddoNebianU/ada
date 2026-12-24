@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 from datetime import datetime, timezone
 from pathlib import Path
@@ -11,6 +12,7 @@ from pathlib import Path
 from .config import Config
 
 MAX_RUNS = 200
+MAX_READ_OUTPUT = 12000
 
 
 def _now() -> str:
@@ -76,6 +78,136 @@ class Recorder:
     @property
     def file(self) -> Path | None:
         return self.path
+
+
+def _short(text, limit: int) -> str:
+    if not isinstance(text, str):
+        return "" if text is None else str(text)
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"…（已截断 {len(text) - limit} 字符）"
+
+
+def _summarize(data: dict) -> dict:
+    steps = []
+    for ev in data.get("events") or []:
+        if ev.get("type") != "tool_call":
+            continue
+        item = {"tool": ev.get("tool", "run_ncm")}
+        if ev.get("command") is not None:
+            item["command"] = ev["command"]
+        elif ev.get("args") is not None:
+            item["args"] = ev["args"]
+        if ev.get("error"):
+            item["error"] = ev["error"]
+        if ev.get("output"):
+            item["output"] = _short(ev["output"], 800)
+        if ev.get("duration_ms") is not None:
+            item["duration_ms"] = ev["duration_ms"]
+        steps.append(item)
+    return {
+        "id": data.get("id"),
+        "started_at": data.get("started_at"),
+        "status": data.get("status"),
+        "user_input": data.get("user_input"),
+        "reply": _short(data.get("reply"), 1000) if data.get("reply") else None,
+        "error": data.get("error"),
+        "duration_ms": data.get("duration_ms"),
+        "steps": steps,
+    }
+
+
+def _detail(data: dict) -> dict:
+    events = []
+    for ev in data.get("events") or []:
+        kind = ev.get("type")
+        if kind == "model_request":
+            continue
+        item = {"type": kind, "step": ev.get("step")}
+        if kind == "tool_call":
+            item["tool"] = ev.get("tool", "run_ncm")
+            if ev.get("command") is not None:
+                item["command"] = ev["command"]
+            elif ev.get("args") is not None:
+                item["args"] = ev["args"]
+            if ev.get("error"):
+                item["error"] = ev["error"]
+            if ev.get("output"):
+                item["output"] = _short(ev["output"], 1500)
+        elif kind == "model_response":
+            response = ev.get("response") or {}
+            choices = response.get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                message = choices[0].get("message") or {}
+                item["content"] = _short(message.get("content"), 1500)
+                calls = message.get("tool_calls") or []
+                item["tool_calls"] = [
+                    {
+                        "name": (c.get("function") or {}).get("name"),
+                        "arguments": _short((c.get("function") or {}).get("arguments"), 800),
+                    }
+                    for c in calls
+                    if isinstance(c, dict)
+                ]
+        if ev.get("duration_ms") is not None:
+            item["duration_ms"] = ev["duration_ms"]
+        events.append(item)
+    return {
+        "id": data.get("id"),
+        "started_at": data.get("started_at"),
+        "status": data.get("status"),
+        "user_input": data.get("user_input"),
+        "reply": data.get("reply"),
+        "error": data.get("error"),
+        "traceback": _short(data.get("traceback"), 2000) if data.get("traceback") else None,
+        "duration_ms": data.get("duration_ms"),
+        "events": events,
+    }
+
+
+def read_history(limit: int = 3, run_id: str | None = None, exclude_id: str | None = None) -> str:
+    if _disabled():
+        return json.dumps({"error": "历史记录已通过 ADA_NO_HISTORY 关闭"}, ensure_ascii=False)
+    directory = history_dir()
+    try:
+        files = sorted(directory.glob("*.json"), reverse=True)
+    except OSError:
+        files = []
+
+    if run_id is not None:
+        if not isinstance(run_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", run_id):
+            return json.dumps({"error": "非法 run_id"}, ensure_ascii=False)
+        matches = [f for f in files if f.stem == run_id]
+        if not matches:
+            matches = [f for f in files if f.stem.startswith(run_id)]
+        if not matches:
+            return json.dumps({"error": f"未找到运行记录 {run_id}"}, ensure_ascii=False)
+        try:
+            data = json.loads(matches[0].read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return json.dumps({"error": f"无法读取运行记录: {exc}"}, ensure_ascii=False)
+        result = {"run": _detail(data)}
+    else:
+        if not isinstance(limit, int) or isinstance(limit, bool):
+            limit = 3
+        limit = max(1, min(10, limit))
+        runs = []
+        for path in files:
+            if exclude_id and path.stem == exclude_id:
+                continue
+            if len(runs) >= limit:
+                break
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            runs.append(_summarize(data))
+        result = {"runs": runs}
+
+    text = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+    if len(text) > MAX_READ_OUTPUT:
+        text = text[:MAX_READ_OUTPUT] + f"…（历史输出过长，已截断 {len(text) - MAX_READ_OUTPUT} 字符）"
+    return text
 
 
 def start(user_text: str, config: Config) -> Recorder:
