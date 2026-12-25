@@ -252,6 +252,33 @@ class BackendTests(unittest.TestCase):
                 self.assertEqual(result["status"], "ok")
                 self.assertEqual(backend.cookie(), "MUSIC_U=xyz")
 
+    def test_default_quality_is_highest(self):
+        with mock.patch.dict(os.environ, {"ADA_QUALITY": ""}):
+            self.assertEqual(backend.quality(), "jymaster")
+            self.assertEqual(backend.quality_chain(), ("jymaster", "hires", "lossless", "exhigh", "higher", "standard"))
+        with mock.patch.dict(os.environ, {"ADA_QUALITY": "exhigh"}):
+            self.assertEqual(backend.quality_chain(), ("exhigh",))
+
+    def test_stream_url_requests_highest_quality_first(self):
+        with mock.patch.object(
+            backend, "api", return_value={"code": 200, "data": [{"url": "http://x", "level": "jymaster"}]}
+        ) as api, mock.patch.dict(os.environ, {"ADA_QUALITY": ""}):
+            item = backend.stream_url(1)
+        self.assertEqual(item["level"], "jymaster")
+        api.assert_called_once_with("/song/url/v1", id=1, level="jymaster")
+
+    def test_stream_url_falls_back_when_highest_unavailable(self):
+        responses = [
+            {"code": 200, "data": [{"url": None}]},
+            {"code": 200, "data": [{"url": "http://x", "level": "lossless"}]},
+        ]
+        with mock.patch.object(backend, "api", side_effect=responses) as api, mock.patch.dict(
+            os.environ, {"ADA_QUALITY": ""}
+        ):
+            item = backend.stream_url(1)
+        self.assertEqual(item["level"], "lossless")
+        self.assertEqual([c.kwargs["level"] for c in api.call_args_list], ["jymaster", "hires"])
+
     def test_stream_url_error_when_no_url(self):
         with mock.patch.object(backend, "api", return_value={"code": 200, "data": [{"url": None}]}):
             with self.assertRaises(backend.BackendError):
@@ -267,6 +294,12 @@ class BackendTests(unittest.TestCase):
 
 
 class PlayerDaemonTests(unittest.TestCase):
+    def test_daemon_reports_package_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp}):
+                daemon = player_daemon.PlayerDaemon()
+                self.assertEqual(daemon.handle({"cmd": "version"})["version"], agent.__version__)
+
     def test_queue_list_shape_and_persistence(self):
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.dict(os.environ, {"XDG_STATE_HOME": tmp}):
@@ -663,6 +696,47 @@ class CliTests(unittest.TestCase):
         with mock.patch("sys.stdout") as out:
             self.assertEqual(cli.main([]), 0)
             out.write.assert_called()
+
+    def test_every_agent_tool_has_cli_command(self):
+        tool_names = {tool["function"]["name"] for tool in agent.TOOLS}
+        cli_names = {name for name, _, _ in cli.TOOL_USAGE}
+        self.assertEqual(tool_names, cli_names)
+
+    def test_direct_music_command(self):
+        with mock.patch.object(cli.music, "run_command", return_value='exit=0\n{"success":true}') as run, mock.patch(
+            "sys.stdout"
+        ) as out:
+            self.assertEqual(cli.main(["music", "state"]), 0)
+        run.assert_called_once_with(["state"], max_output=None)
+        text = "".join(call.args[0] for call in out.write.call_args_list)
+        self.assertIn('"success": true', text)
+
+    def test_direct_run_music_alias_and_error_code(self):
+        with mock.patch.object(
+            cli.music, "run_command", return_value='exit=1\n{"success":false,"message":"bad"}'
+        ) as run, mock.patch("sys.stdout"):
+            self.assertEqual(cli.main(["run_music", "play", "--song", "--original-id", "1"]), 1)
+        run.assert_called_once_with(["play", "--song", "--original-id", "1"], max_output=None)
+
+    def test_direct_history_command(self):
+        with mock.patch.object(cli.history, "read_history", return_value='{"runs":[]}') as read, mock.patch(
+            "sys.stdout"
+        ):
+            self.assertEqual(cli.main(["history", "--limit", "2", "--run-id", "abc"]), 0)
+        read.assert_called_once_with(limit=2, run_id="abc")
+
+    def test_direct_history_error_and_bad_args(self):
+        with mock.patch.object(cli.history, "read_history", return_value='{"error":"missing"}'), mock.patch("sys.stdout"):
+            self.assertEqual(cli.main(["read_history", "--run-id", "abc"]), 1)
+        with mock.patch("sys.stderr"):
+            self.assertEqual(cli.main(["history", "--limit", "bad"]), 2)
+
+    def test_direct_tools_listing(self):
+        with mock.patch("sys.stdout") as out:
+            self.assertEqual(cli.main(["tools"]), 0)
+        text = "".join(call.args[0] for call in out.write.call_args_list)
+        self.assertIn("run_music", text)
+        self.assertIn("read_history", text)
 
     def test_config_error(self):
         with mock.patch.object(cli, "load_config", side_effect=config.ConfigError("bad")), mock.patch(

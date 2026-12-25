@@ -11,7 +11,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import backend, paths
+from . import __version__, backend, paths
 
 SOCKET_NAME = "player.sock"
 MPV_SOCK = "mpv.sock"
@@ -513,6 +513,8 @@ class PlayerDaemon:
 
     def handle(self, req: dict) -> dict:
         cmd = req.get("cmd")
+        if cmd == "version":
+            return {"version": __version__}
         if cmd == "play_song":
             return self.play_song(req["id"])
         if cmd == "play_playlist":

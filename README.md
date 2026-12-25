@@ -66,6 +66,22 @@ ada "what song is playing right now?"
 ada "add Taylor Swift's Love Story to the queue"
 ```
 
+### Direct tool calls (no model)
+
+Every tool the AI can call is also directly callable by you, without the model:
+
+```bash
+ada tools                         # list AI tools and their CLI forms
+ada music help                    # all built-in music commands
+ada music state                   # same as the run_music tool
+ada music search song --keyword "Love Story Taylor Swift"
+ada music play --song --original-id 19292984
+ada history --limit 5             # same as the read_history tool
+ada history --run-id <id>         # details of one run
+```
+
+`ada run_music ...` and `ada read_history ...` are aliases using the tool names verbatim. Direct calls print pretty JSON and exit non-zero on failure.
+
 ## Configuration
 
 No API key, model, or base URL is baked in. Configuration comes from environment variables or a TOML file (`~/.config/ada/config.toml`, path overridable via `ADA_CONFIG`). Environment variables take precedence.
@@ -96,7 +112,7 @@ timeout = 60
 | `ADA_API_DIR` | Where api-enhanced is installed (default `~/.local/share/ada/api-enhanced`) |
 | `ADA_API_PORT` | Local api-enhanced port (default `39001`) |
 | `ADA_API_URL` | Use an already-running api-enhanced server instead of spawning one |
-| `ADA_QUALITY` | Stream quality level (default `exhigh`) |
+| `ADA_QUALITY` | Stream quality level (default `jymaster`, highest; falls back to `hires`/`lossless`/`exhigh`/`higher`/`standard` when unavailable) |
 | `ADA_PROXY` or `proxy` in config.toml | HTTP proxy for outbound NetEase requests (falls back to `HTTPS_PROXY`/`HTTP_PROXY`) |
 | `ADA_MPV` | Path to the `mpv` binary |
 | `ADA_NODE` / `ADA_NPM` | Paths to `node` / `npm` |
@@ -138,6 +154,7 @@ Choices made for speed:
 
 ## Backend notes
 
+- Audio quality defaults to `jymaster` (超清母带, highest tier available for the account); when a song has no master stream, Ada falls back through `hires`, `lossless`, `exhigh`, `higher`, `standard`.
 - api-enhanced uses the reverse-engineered NetEase app protocol and your own account cookie. It is unofficial and may break or be rate-limited when NetEase changes its API; keep using your own account and do not redistribute the cookie.
 - The local api-enhanced server binds to `127.0.0.1` only; the cookie is sent in the `Cookie` header, never in the URL.
 - First run installs the backend package (about 300 npm packages) and may take ~30 seconds.

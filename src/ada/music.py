@@ -389,21 +389,21 @@ def _artist(args: list[str]) -> dict:
     return {"code": 200, "records": [_slim_song(r) for r in rows[:MAX_RECORDS]]}
 
 
-def _format(code: int, payload) -> str:
+def _format(code: int, payload, max_output: int | None = MAX_OUTPUT) -> str:
     text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    if len(text) > MAX_OUTPUT:
-        text = text[:MAX_OUTPUT] + f"…（输出过长，已截断 {len(text) - MAX_OUTPUT} 字符）"
+    if max_output and len(text) > max_output:
+        text = text[:max_output] + f"…（输出过长，已截断 {len(text) - max_output} 字符）"
     return f"exit={code}\n{text}"
 
 
-def run_command(args: list[str], user_text: str = "", timeout: float = 60.0) -> str:
+def run_command(args: list[str], user_text: str = "", timeout: float = 60.0, max_output: int | None = MAX_OUTPUT) -> str:
     del user_text, timeout
     try:
         cmd = _strip(args)
         if not cmd:
             raise MusicError("命令为空")
         if cmd[0] == "help" or any(arg in ("-h", "--help") for arg in cmd):
-            return _format(0, {"usage": USAGE})
+            return _format(0, {"usage": USAGE}, max_output)
         top = cmd[0]
         if top.startswith("-"):
             raise MusicError(f"非法命令: {top!r}")
@@ -422,9 +422,9 @@ def run_command(args: list[str], user_text: str = "", timeout: float = 60.0) -> 
             "artist": _artist,
         }
         if top == "state":
-            return _format(0, player.request("state"))
+            return _format(0, player.request("state"), max_output)
         if top in ("pause", "resume", "stop", "next", "prev"):
-            return _format(0, player.request(top))
+            return _format(0, player.request(top), max_output)
         if top == "seek":
             positional, opts = _parse(rest)
             raw = opts.get("seconds") or (positional[0] if positional else "")
@@ -432,7 +432,7 @@ def run_command(args: list[str], user_text: str = "", timeout: float = 60.0) -> 
                 seconds = float(raw)
             except ValueError as exc:
                 raise MusicError("seek 需要秒数") from exc
-            return _format(0, player.request("seek", seconds=seconds))
+            return _format(0, player.request("seek", seconds=seconds), max_output)
         if top == "volume":
             positional, opts = _parse(rest)
             raw = opts.get("level") or (positional[0] if positional else "")
@@ -440,10 +440,10 @@ def run_command(args: list[str], user_text: str = "", timeout: float = 60.0) -> 
                 level = int(raw)
             except ValueError as exc:
                 raise MusicError("volume 需要 0-100 的整数") from exc
-            return _format(0, player.request("volume", level=level))
+            return _format(0, player.request("volume", level=level), max_output)
         handler = handlers.get(top)
         if not handler:
             raise MusicError(f"内置后端不支持命令: {top}")
-        return _format(0, handler(rest))
+        return _format(0, handler(rest), max_output)
     except (MusicError, backend.BackendError, PlayerError) as exc:
-        return _format(1, {"success": False, "message": str(exc)})
+        return _format(1, {"success": False, "message": str(exc)}, max_output)

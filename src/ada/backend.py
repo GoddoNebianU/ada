@@ -87,8 +87,19 @@ def clear_cookie() -> None:
         pass
 
 
+TOP_QUALITY = "jymaster"
+FALLBACK_QUALITIES = ("hires", "lossless", "exhigh", "higher", "standard")
+
+
 def quality() -> str:
-    return os.environ.get("ADA_QUALITY", "exhigh")
+    return os.environ.get("ADA_QUALITY") or TOP_QUALITY
+
+
+def quality_chain() -> tuple[str, ...]:
+    current = quality()
+    if current == TOP_QUALITY:
+        return (current, *FALLBACK_QUALITIES)
+    return (current,)
 
 
 def proxy_url() -> str:
@@ -501,12 +512,13 @@ def album_info(aid) -> dict:
 
 
 def stream_url(sid) -> dict:
-    d = api("/song/url/v1", id=sid, level=quality())
-    items = d.get("data") or []
-    item = items[0] if items else {}
-    if not item.get("url"):
-        raise BackendError("这首歌曲暂无音源或暂无播放权限（可能需要登录、会员，或开放平台无授权）")
-    return item
+    for level in quality_chain():
+        d = api("/song/url/v1", id=sid, level=level)
+        items = d.get("data") or []
+        item = items[0] if items else {}
+        if item.get("url"):
+            return item
+    raise BackendError("这首歌曲暂无音源或暂无播放权限（可能需要登录、会员，或开放平台无授权）")
 
 
 def lyrics(sid) -> dict:

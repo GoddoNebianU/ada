@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
 import time
+from pathlib import Path
 
-from . import paths
+from . import __version__, paths
 from .player_daemon import SOCKET_NAME, PlayerError
 
 COMMAND_TIMEOUT = float(os.environ.get("ADA_PLAYER_TIMEOUT", "90"))
@@ -37,25 +39,22 @@ def _spawn() -> None:
     log.close()
 
 
-def request(cmd: str, **params) -> dict:
-    payload = (json.dumps({"cmd": cmd, **params}, ensure_ascii=False) + "\n").encode("utf-8")
-
-    sock = None
+def _connect_or_spawn():
     last_error = None
     for attempt in range(50):
         try:
-            sock = _connect(timeout=2.0)
-            break
+            return _connect(timeout=2.0)
         except OSError as exc:
             last_error = exc
             if attempt == 0:
                 _spawn()
             time.sleep(0.1)
-    if sock is None:
-        raise PlayerError(f"无法连接播放器守护进程: {last_error}")
+    raise PlayerError(f"无法连接播放器守护进程: {last_error}")
 
+
+def _send_recv(sock, payload: bytes, timeout: float) -> dict:
     try:
-        sock.settimeout(COMMAND_TIMEOUT)
+        sock.settimeout(timeout)
         sock.sendall(payload)
         data = b""
         while not data.endswith(b"\n"):
@@ -66,19 +65,95 @@ def request(cmd: str, **params) -> dict:
         if not data.strip():
             raise PlayerError("播放器守护进程无响应")
         resp = json.loads(data.decode("utf-8"))
-        if not resp.get("ok"):
-            raise PlayerError(resp.get("error") or "播放器命令失败")
-        return resp.get("result") or {}
+        if not isinstance(resp, dict):
+            raise PlayerError("播放器守护进程返回了无效数据")
+        return resp
     except socket.timeout as exc:
         raise PlayerError(
-            f"播放器响应超时（{COMMAND_TIMEOUT:g}s，可能正在获取音源或网络卡住，请稍后用 state 查看）"
+            f"播放器响应超时（{timeout:g}s，可能正在获取音源或网络卡住，请稍后用 state 查看）"
         ) from exc
     except OSError as exc:
         raise PlayerError(f"与播放器守护进程通信失败: {exc}") from exc
     except json.JSONDecodeError as exc:
         raise PlayerError("播放器守护进程返回了无效数据") from exc
+
+
+def _daemon_pids() -> list[int]:
+    """Find running ada.player_daemon processes for this user and state directory."""
+    pids: list[int] = []
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return pids
+    wanted_state = os.environ.get("XDG_STATE_HOME")
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == os.getpid():
+            continue
+        try:
+            if entry.stat().st_uid != os.getuid():
+                continue
+            cmdline = (entry / "cmdline").read_bytes().decode("utf-8", "replace")
+            if "ada.player_daemon" not in cmdline:
+                continue
+            environ = (entry / "environ").read_bytes().decode("utf-8", "replace").split("\0")
+        except OSError:
+            continue
+        env_state = None
+        for item in environ:
+            if item.startswith("XDG_STATE_HOME="):
+                env_state = item.split("=", 1)[1]
+                break
+        if env_state != wanted_state:
+            continue
+        pids.append(pid)
+    return pids
+
+
+def _kill_daemons() -> None:
+    for pid in _daemon_pids():
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            continue
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline and _daemon_pids():
+        time.sleep(0.05)
+    for pid in _daemon_pids():
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def request(cmd: str, **params) -> dict:
+    payload_obj = {"cmd": cmd, **params}
+    payload = (json.dumps(payload_obj, ensure_ascii=False) + "\n").encode("utf-8")
+    wanted = (json.dumps({"cmd": "version"}, ensure_ascii=False) + "\n").encode("utf-8")
+
+    for attempt in range(2):
+        sock = _connect_or_spawn()
+        try:
+            version_resp = _send_recv(sock, wanted, timeout=5.0)
+        finally:
+            sock.close()
+        if version_resp.get("ok") and (version_resp.get("result") or {}).get("version") == __version__:
+            break
+        if attempt == 0:
+            _kill_daemons()
+            time.sleep(0.2)
+            continue
+        raise PlayerError("播放器守护进程版本不匹配，无法自动重启")
+
+    sock = _connect_or_spawn()
+    try:
+        resp = _send_recv(sock, payload, timeout=COMMAND_TIMEOUT)
     finally:
         sock.close()
+    if not resp.get("ok"):
+        raise PlayerError(resp.get("error") or "播放器命令失败")
+    return resp.get("result") or {}
 
 
 def state() -> dict:

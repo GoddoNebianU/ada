@@ -66,6 +66,22 @@ ada "现在放的是什么歌"
 ada "把 Taylor Swift 的 Love Story 加进播放队列"
 ```
 
+### 直接调用工具（不经过模型）
+
+AI 能调用的每个工具都可以由用户直接用 CLI 调用：
+
+```bash
+ada tools                         # 列出 AI 工具及对应的 CLI 调用方式
+ada music help                    # 查看全部内置音乐命令
+ada music state                   # 等同 run_music 工具
+ada music search song --keyword "Love Story Taylor Swift"
+ada music play --song --original-id 19292984
+ada history --limit 5             # 等同 read_history 工具
+ada history --run-id <id>         # 查看某次运行详情
+```
+
+`ada run_music ...` 和 `ada read_history ...` 是工具原名的别名。直接调用会输出格式化 JSON，失败时退出码非 0。
+
 ## 配置
 
 不内置任何 API Key、模型名或 Base URL。配置来自环境变量或 TOML 文件（`~/.config/ada/config.toml`，可用 `ADA_CONFIG` 覆盖路径）。环境变量优先。
@@ -96,7 +112,7 @@ timeout = 60
 | `ADA_API_DIR` | api-enhanced 安装目录（默认 `~/.local/share/ada/api-enhanced`） |
 | `ADA_API_PORT` | 本地 api-enhanced 端口（默认 `39001`） |
 | `ADA_API_URL` | 使用已经在运行的外部 api-enhanced 服务，不自动启动 |
-| `ADA_QUALITY` | 音质等级（默认 `exhigh`） |
+| `ADA_QUALITY` | 音质等级（默认 `jymaster` 超清母带，最高；不可用时依次降级为 `hires`/`lossless`/`exhigh`/`higher`/`standard`） |
 | `ADA_PROXY` 或 config.toml 的 `proxy` | 网易云出站请求代理（未设置时回退到 `HTTPS_PROXY`/`HTTP_PROXY`） |
 | `ADA_MPV` | `mpv` 可执行文件路径 |
 | `ADA_NODE` / `ADA_NPM` | `node` / `npm` 路径 |
@@ -138,6 +154,7 @@ user info|favorite|history
 
 ## 后端说明
 
+- 默认音质为 `jymaster`（超清母带，账号可用的最高档）；某首歌没有母带音源时，按 `hires` → `lossless` → `exhigh` → `higher` → `standard` 自动降级。
 - api-enhanced 使用逆向的网易云 App 协议 + 你自己的账号 cookie，属于非官方接口；网易改版或风控时可能失效。请只用于自己的账号，不要分享或分发 cookie。
 - 本地 api-enhanced 只监听 `127.0.0.1`，cookie 通过 `Cookie` 请求头发送，不会出现在 URL 中。
 - 首次运行会安装 npm 后端依赖（约 300 个包），可能需要 30 秒左右。
