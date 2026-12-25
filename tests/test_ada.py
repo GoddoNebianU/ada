@@ -159,6 +159,31 @@ class BackendTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"ADA_CONFIG": str(path), "HTTPS_PROXY": "http://127.0.0.1:7890"}, clear=True):
                 self.assertEqual(backend.proxy_url(), "http://127.0.0.1:7890")
 
+    def test_api_passes_proxy_to_backend(self):
+        class Resp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b'{"code": 200, "ok": true}'
+
+        captured = {}
+
+        def fake_urlopen(request, timeout=30):
+            captured["url"] = request.full_url
+            return Resp()
+
+        with mock.patch.object(backend, "ensure_server"), mock.patch.object(
+            backend, "proxy_url", return_value="http://127.0.0.1:7890"
+        ), mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            backend.api("/song/url/v1", id=1)
+        self.assertIn("proxy=http%3A%2F%2F127.0.0.1%3A7890", captured["url"])
+
     def test_api_retries_on_502_and_succeeds(self):
         import io
         import urllib.error

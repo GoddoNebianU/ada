@@ -299,6 +299,9 @@ def api(path: str, **params) -> dict:
     for k, v in list(params.items()):
         if isinstance(v, bool):
             params[k] = "true" if v else "false"
+    proxy = proxy_url()
+    if proxy:
+        params.setdefault("proxy", proxy)
     params["_t"] = str(time.time_ns())
     query = urllib.parse.urlencode(params, doseq=True)
     url = f"{api_base()}{path}" + (f"?{query}" if query else "")
