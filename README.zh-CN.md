@@ -39,11 +39,19 @@ ada --login
 
 会显示登录二维码（系统有 `xdg-open` 时会自动打开 `~/.local/state/ada/login_qr.png`）并打印登录链接，用网易云音乐 App 扫码确认即可。登录 cookie 保存在 `~/.local/state/ada/music_cookie`，权限为 `600`。
 
-如果二维码接口超时，可带代理重试：
+如果二维码接口超时，可在 `~/.config/ada/config.toml` 里固定设置一次代理：
+
+```toml
+proxy = "http://127.0.0.1:7890"
+```
+
+或只在单次命令里指定：
 
 ```bash
 HTTPS_PROXY=http://127.0.0.1:7890 ada --login
 ```
+
+代理设置变化后，Ada 会自动重启本地后端使其生效。
 
 用 `ada --logout` 清除本地 cookie。
 
@@ -89,6 +97,7 @@ timeout = 60
 | `ADA_API_PORT` | 本地 api-enhanced 端口（默认 `39001`） |
 | `ADA_API_URL` | 使用已经在运行的外部 api-enhanced 服务，不自动启动 |
 | `ADA_QUALITY` | 音质等级（默认 `exhigh`） |
+| `ADA_PROXY` 或 config.toml 的 `proxy` | 网易云出站请求代理（未设置时回退到 `HTTPS_PROXY`/`HTTP_PROXY`） |
 | `ADA_MPV` | `mpv` 可执行文件路径 |
 | `ADA_NODE` / `ADA_NPM` | `node` / `npm` 路径 |
 | `ADA_API_PACKAGE` | 覆盖 npm 包规格（默认 `@neteasecloudmusicapienhanced/api@4.42.0`） |

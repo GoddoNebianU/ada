@@ -7,3 +7,6 @@ base_url = "https://opencode.ai/inference/go/openai/v1"
 model = "deepseek-v4.1-flash"
 effort = "none"
 timeout = 60
+
+# 可选：网易云出站请求的代理（也可用环境变量 ADA_PROXY / HTTPS_PROXY）
+# proxy = "http://127.0.0.1:7890"

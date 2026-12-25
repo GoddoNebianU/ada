@@ -11,9 +11,11 @@ import base64
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
+import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -89,6 +91,27 @@ def quality() -> str:
     return os.environ.get("ADA_QUALITY", "exhigh")
 
 
+def proxy_url() -> str:
+    """Proxy for outbound NetEase requests: ADA_PROXY, standard env, or config.toml."""
+    for name in ("ADA_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        value = os.environ.get(name)
+        if value and value.strip():
+            return value.strip()
+    try:
+        from .config import config_path
+
+        path = config_path()
+        if path.is_file():
+            with path.open("rb") as fh:
+                data = tomllib.load(fh)
+            value = data.get("proxy")
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    except (OSError, tomllib.TOMLDecodeError, ValueError):
+        pass
+    return ""
+
+
 # ───────────────────────── api-enhanced server ─────────────────────────
 
 
@@ -139,26 +162,125 @@ def _install(directory: Path) -> Path:
     return app
 
 
+def _meta_path() -> Path:
+    return paths.state_dir() / "backend.json"
+
+
+def _read_meta() -> dict:
+    try:
+        return json.loads(_meta_path().read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _write_meta(data: dict) -> None:
+    try:
+        path = _meta_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _pid_alive(pid) -> bool:
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _find_backend_pid() -> int | None:
+    """Best-effort lookup of a legacy backend process listening on our port (Linux /proc)."""
+    want_port = str(api_port())
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return None
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            cmdline = (entry / "cmdline").read_bytes().decode("utf-8", "replace")
+            if "@neteasecloudmusicapienhanced/api/app.js" not in cmdline:
+                continue
+            environ = (entry / "environ").read_bytes().decode("utf-8", "replace").split("\0")
+        except OSError:
+            continue
+        if f"PORT={want_port}" in environ:
+            return int(entry.name)
+    return None
+
+
+def _stop_pid(pid) -> bool:
+    if not _pid_alive(pid):
+        return False
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "replace")
+    except OSError:
+        cmdline = ""
+    if "api" not in cmdline:
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(20):
+            if not _pid_alive(pid):
+                break
+            time.sleep(0.1)
+        if _pid_alive(pid):
+            os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    return True
+
+
+def _stop_stale_server() -> bool:
+    """Stop the spawned backend if its proxy setting differs from the current one."""
+    want = proxy_url()
+    meta = _read_meta()
+    if meta:
+        if meta.get("proxy", "") == want:
+            return False
+        pid = meta.get("pid")
+    else:
+        if not want:
+            return False
+        pid = _find_backend_pid()
+    return _stop_pid(pid)
+
+
 def ensure_server() -> None:
     if os.environ.get("ADA_API_URL"):
         return
+    proxy = proxy_url()
     if _ping():
-        return
+        if _stop_stale_server():
+            time.sleep(0.2)
+        else:
+            return
     app = _install(api_dir())
     node = _node()
     log_path = paths.state_dir() / "backend.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log = log_path.open("a", encoding="utf-8")
-    subprocess.Popen(
+    env = {**os.environ, "PORT": str(api_port()), "HOST": "127.0.0.1"}
+    if proxy:
+        for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+            env.setdefault(key, proxy)
+        env["NO_PROXY"] = env.get("NO_PROXY", "127.0.0.1,localhost")
+        env["no_proxy"] = env.get("no_proxy", "127.0.0.1,localhost")
+    proc = subprocess.Popen(
         [node, str(app)],
         cwd=str(app.parent),
         stdin=subprocess.DEVNULL,
         stdout=log,
         stderr=subprocess.STDOUT,
         start_new_session=True,
-        env={**os.environ, "PORT": str(api_port()), "HOST": "127.0.0.1"},
+        env=env,
     )
     log.close()
+    _write_meta({"pid": proc.pid, "proxy": proxy, "port": api_port(), "dir": str(app)})
     for _ in range(150):
         time.sleep(0.2)
         if _ping():
@@ -184,20 +306,37 @@ def api(path: str, **params) -> dict:
     ck = cookie()
     if ck:
         headers["Cookie"] = ck
-    try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as resp:
-            data = json.load(resp)
-    except urllib.error.HTTPError as exc:
-        detail = exc.read()[:300].decode("utf-8", "replace")
-        raise BackendError(f"内置音乐后端 {path} → HTTP {exc.code}: {detail}") from exc
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        raise BackendError(f"内置音乐后端不可达: {exc}") from exc
+    data = None
+    last_error = None
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as resp:
+                data = json.load(resp)
+            break
+        except urllib.error.HTTPError as exc:
+            detail = exc.read()[:300].decode("utf-8", "replace")
+            last_error = f"内置音乐后端 {path} → HTTP {exc.code}: {detail}"
+            if exc.code in (502, 503, 504) and attempt < 2:
+                time.sleep(0.5 * (attempt + 1))
+                continue
+            raise BackendError(last_error) from exc
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            last_error = f"内置音乐后端不可达: {exc}"
+            if attempt < 2:
+                time.sleep(0.5 * (attempt + 1))
+                continue
+            raise BackendError(last_error) from exc
+    if data is None:
+        raise BackendError(last_error or "内置音乐后端请求失败")
     code = data.get("code")
     if code == 301:
         raise BackendError("内置音乐后端未登录，请先运行 ada --login")
     if code is not None and code not in ALLOWED_CODES:
         message = data.get("message") or data.get("msg") or ""
         raise BackendError(f"内置音乐后端 {path} → code={code} {message}".strip())
+    if code == 502:
+        message = data.get("msg") or data.get("message") or "上游请求超时"
+        raise BackendError(f"内置音乐后端 {path} → 上游请求失败: {message}")
     return data
 
 

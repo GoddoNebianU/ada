@@ -146,6 +146,45 @@ class BackendTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"ADA_API_URL": "http://x:1/"}, clear=False):
             self.assertEqual(backend.api_base(), "http://x:1")
 
+    def test_proxy_url_from_env_and_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.toml"
+            path.write_text('proxy = "http://127.0.0.1:7890"\n', encoding="utf-8")
+            env = {"ADA_CONFIG": str(path)}
+            with mock.patch.dict(os.environ, env, clear=True):
+                self.assertEqual(backend.proxy_url(), "http://127.0.0.1:7890")
+            env = {"ADA_CONFIG": str(path), "ADA_PROXY": "http://127.0.0.1:8888"}
+            with mock.patch.dict(os.environ, env, clear=True):
+                self.assertEqual(backend.proxy_url(), "http://127.0.0.1:8888")
+            with mock.patch.dict(os.environ, {"ADA_CONFIG": str(path), "HTTPS_PROXY": "http://127.0.0.1:7890"}, clear=True):
+                self.assertEqual(backend.proxy_url(), "http://127.0.0.1:7890")
+
+    def test_api_retries_on_502_and_succeeds(self):
+        import io
+        import urllib.error
+
+        class Resp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b'{"code": 200, "ok": true}'
+
+        err = urllib.error.HTTPError(
+            "http://x", 502, "bad gateway", {}, io.BytesIO(b'{"code":502,"msg":"ETIMEDOUT"}')
+        )
+        with mock.patch.object(backend, "ensure_server"), mock.patch(
+            "urllib.request.urlopen", side_effect=[err, Resp()]
+        ) as urlopen, mock.patch("time.sleep"):
+            data = backend.api("/test")
+        self.assertEqual(data["ok"], True)
+        self.assertEqual(urlopen.call_count, 2)
+
     def test_account_parses_logged_in_payload(self):
         payload = {
             "code": 200,

@@ -39,11 +39,19 @@ ada --login
 
 This shows a QR code (opens `~/.local/state/ada/login_qr.png` when `xdg-open` is available) and prints the login URL. Scan it with the NetEase Cloud Music app; the session cookie is stored at `~/.local/state/ada/music_cookie` with mode `600`.
 
-If the QR endpoint times out, retry through your proxy:
+If the QR endpoint times out, set a proxy once in `~/.config/ada/config.toml`:
+
+```toml
+proxy = "http://127.0.0.1:7890"
+```
+
+or pass it for one command:
 
 ```bash
 HTTPS_PROXY=http://127.0.0.1:7890 ada --login
 ```
+
+Ada restarts the local backend automatically when the proxy setting changes.
 
 Clear the local cookie with `ada --logout`.
 
@@ -89,6 +97,7 @@ timeout = 60
 | `ADA_API_PORT` | Local api-enhanced port (default `39001`) |
 | `ADA_API_URL` | Use an already-running api-enhanced server instead of spawning one |
 | `ADA_QUALITY` | Stream quality level (default `exhigh`) |
+| `ADA_PROXY` or `proxy` in config.toml | HTTP proxy for outbound NetEase requests (falls back to `HTTPS_PROXY`/`HTTP_PROXY`) |
 | `ADA_MPV` | Path to the `mpv` binary |
 | `ADA_NODE` / `ADA_NPM` | Paths to `node` / `npm` |
 | `ADA_API_PACKAGE` | Override the npm package spec (default `@neteasecloudmusicapienhanced/api@4.42.0`) |
