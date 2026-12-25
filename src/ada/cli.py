@@ -12,33 +12,24 @@ from . import history, music
 from .agent import AgentError, run_agent
 from .config import ConfigError, config_path, load_config
 
-USAGE = """用法: ada "<你对网易云音乐说的话>"
+USAGE = """用法:
+  ada "<自然语言>"                         让 AI 操作网易云音乐
+  ada music <命令...>                      直接执行音乐命令（同 run_music）
+  ada history [--limit N] [--run-id ID]    查看运行历史（同 read_history）
+  ada tools                                列出 AI 工具
+  ada music help                           音乐命令列表
+  ada --login | --logout                   扫码登录 / 退出
+
+工具别名: ada run_music ... / ada read_history ...
+
+配置（环境变量或 ~/.config/ada/config.toml）:
+  ADA_API_KEY 或 OPENCODE_API_KEY, ADA_BASE_URL, ADA_MODEL 必需
+  可选: ADA_EFFORT（默认 none）、ADA_TIMEOUT（默认 60）、proxy
 
 示例:
   ada "切歌"
   ada "播放周杰伦的晴天"
-  ada "现在放的是什么歌"
-
-直接调用 AI 工具（不经过模型，响应更快）:
-  ada music <音乐命令...>      等同 AI 的 run_music，例如 ada music state
-  ada run_music <音乐命令...>  同上（工具原名）
-  ada music help               列出全部内置音乐命令
-  ada history [--limit N] [--run-id ID]   等同 AI 的 read_history
-  ada read_history ...         同上（工具原名）
-  ada tools                    列出 AI 可调用的全部工具及 CLI 调用方式
-
-登录:
-  ada --login    用网易云音乐 App 扫码登录（保存本地 cookie）
-  ada --logout   清除本地登录 cookie
-
-模型配置（环境变量或 ~/.config/ada/config.toml）:
-  api_key   必需，或使用环境变量 ADA_API_KEY / OPENCODE_API_KEY
-  base_url  必需，OpenAI 兼容接口地址，例如 https://opencode.ai/inference/go/openai/v1
-  model     必需，模型 ID
-  effort    可选，reasoning_effort，默认 none（更快）
-
-内置音乐后端: api-enhanced（首次运行自动安装到 ~/.local/share/ada/api-enhanced，需要 Node.js >= 22）
-默认音质: jymaster（超清母带），不可用时自动降级到 hires/lossless/exhigh/higher/standard；可用 ADA_QUALITY 覆盖。
+  ada music state
 """
 
 TOOL_USAGE = [
