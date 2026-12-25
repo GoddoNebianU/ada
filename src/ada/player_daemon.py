@@ -194,6 +194,7 @@ class PlayerDaemon:
         self.loading = False
         self.load_err: str | None = None
         self.play_err: str | None = None
+        self.generation = 0
         self.state_path = paths.state_dir() / PLAYER_STATE
         self.mpv = Mpv(paths.state_dir() / MPV_SOCK, paths.state_dir() / MPV_LOG, self._on_event)
         self._restore()
@@ -246,29 +247,41 @@ class PlayerDaemon:
                 self.cond.notify_all()
                 nxt = self.pos + 1
                 if 0 <= nxt < len(self.queue):
-                    threading.Thread(target=self._auto_advance, args=(nxt,), daemon=True).start()
+                    self.generation += 1
+                    gen = self.generation
+                    threading.Thread(target=self._auto_advance, args=(nxt, gen), daemon=True).start()
             elif reason in ("error", "unknown") and len(self.queue) > 1:
                 nxt = self.pos + 1
                 if 0 <= nxt < len(self.queue):
-                    threading.Thread(target=self._auto_advance, args=(nxt,), daemon=True).start()
+                    self.generation += 1
+                    gen = self.generation
+                    threading.Thread(target=self._auto_advance, args=(nxt, gen), daemon=True).start()
 
-    def _auto_advance(self, index: int) -> None:
+    def _auto_advance(self, index: int, gen: int) -> None:
         try:
-            self._play_index(index, wait=False)
+            self._play_index(index, wait=False, gen=gen)
         except Exception as exc:
             with self.lock:
-                self.play_err = str(exc)
-                self.loading = False
-                self.cond.notify_all()
+                if self.generation == gen:
+                    self.play_err = str(exc)
+                    self.loading = False
+                    self.cond.notify_all()
 
-    def _play_index(self, index: int, wait: bool = True) -> dict:
+    def _play_index(self, index: int, wait: bool = True, gen: int | None = None) -> dict:
         with self.lock:
+            if gen is None:
+                self.generation += 1
+                gen = self.generation
+            if self.generation != gen:
+                raise PlayerError("播放已取消")
             if not self.queue or not (0 <= index < len(self.queue)):
                 raise PlayerError("播放队列为空")
             self.pos = index
             row = self.queue[index]
         info = backend.stream_url(row["id"])
         with self.lock:
+            if self.generation != gen:
+                raise PlayerError("播放已取消")
             self._play_error_clear()
             self.mpv.connect()
             self.loading = True
@@ -350,8 +363,10 @@ class PlayerDaemon:
         if not row.get("playable"):
             raise PlayerError("这首歌当前账号不可播放（无音源或无版权）")
         with self.lock:
+            self.generation += 1
+            gen = self.generation
             self.queue, self.pos = [row], 0
-        state = self._play_index(0, wait=True)
+        state = self._play_index(0, wait=True, gen=gen)
         return {"success": True, "message": f"正在播放：{row.get('name')} - {row.get('artist')}", "state": state}
 
     def play_playlist(self, pid) -> dict:
@@ -360,8 +375,10 @@ class PlayerDaemon:
         if not playable:
             raise PlayerError("这个歌单里没有当前账号可播放的歌曲")
         with self.lock:
+            self.generation += 1
+            gen = self.generation
             self.queue, self.pos = playable, 0
-        state = self._play_index(0, wait=True)
+        state = self._play_index(0, wait=True, gen=gen)
         return {"success": True, "message": f"正在播放歌单（{len(playable)} 首可播放）", "state": state}
 
     def queue_add(self, sid, nxt: bool = False) -> dict:
@@ -380,7 +397,10 @@ class PlayerDaemon:
                 start = False
             self._save()
         if start:
-            state = self._play_index(0, wait=True)
+            with self.lock:
+                self.generation += 1
+                gen = self.generation
+            state = self._play_index(0, wait=True, gen=gen)
             return {"success": True, "message": "已加入队列并开始播放", "state": state}
         return {"success": True, "message": "已加入播放队列"}
 
@@ -401,6 +421,7 @@ class PlayerDaemon:
 
     def queue_clear(self) -> dict:
         with self.lock:
+            self.generation += 1
             self.queue, self.pos = [], -1
             self.loading = False
             self.load_err = None
@@ -427,7 +448,11 @@ class PlayerDaemon:
         if not has_queue:
             raise PlayerError("播放队列为空，请先播放歌曲")
         if not self.mpv.alive() or self.mpv.prop("idle-active"):
-            state = self._play_index(self.pos, wait=True)
+            with self.lock:
+                self.generation += 1
+                gen = self.generation
+                pos = self.pos
+            state = self._play_index(pos, wait=True, gen=gen)
             return {"success": True, "message": "已恢复播放", "state": state}
         self.mpv.send(["set_property", "pause", False])
         return {"success": True, "message": "已恢复播放"}
@@ -440,6 +465,7 @@ class PlayerDaemon:
         except PlayerError:
             pass
         with self.lock:
+            self.generation += 1
             self.loading = False
             self.load_err = None
             self.play_err = None
@@ -450,8 +476,10 @@ class PlayerDaemon:
         with self.lock:
             if not self.queue:
                 raise PlayerError("播放队列为空")
+            self.generation += 1
+            gen = self.generation
             nxt = (self.pos + 1) % len(self.queue)
-        state = self._play_index(nxt, wait=True)
+        state = self._play_index(nxt, wait=True, gen=gen)
         return {"success": True, "state": state}
 
     def prev(self) -> dict:
@@ -463,8 +491,10 @@ class PlayerDaemon:
             self.mpv.send(["seek", 0, "absolute"])
             return {"success": True, "state": self.state()}
         with self.lock:
+            self.generation += 1
+            gen = self.generation
             prv = (self.pos - 1) % len(self.queue)
-        state = self._play_index(prv, wait=True)
+        state = self._play_index(prv, wait=True, gen=gen)
         return {"success": True, "state": state}
 
     def seek(self, seconds: float) -> dict:
@@ -534,10 +564,10 @@ def main() -> int:
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(str(sock_path))
     os.chmod(sock_path, 0o600)
-    server.listen(5)
+    server.listen(16)
     daemon = PlayerDaemon()
-    while True:
-        conn, _ = server.accept()
+
+    def serve(conn):
         with conn:
             data = b""
             while not data.endswith(b"\n"):
@@ -546,7 +576,7 @@ def main() -> int:
                     break
                 data += chunk
             if not data.strip():
-                continue
+                return
             try:
                 req = json.loads(data.decode("utf-8"))
                 result = daemon.handle(req)
@@ -557,6 +587,10 @@ def main() -> int:
                 conn.sendall((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
             except OSError:
                 pass
+
+    while True:
+        conn, _ = server.accept()
+        threading.Thread(target=serve, args=(conn,), daemon=True).start()
 
 
 if __name__ == "__main__":
