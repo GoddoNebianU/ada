@@ -11,10 +11,29 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import __version__, history, music
+from . import __version__, history, i18n, music
 from .config import Config
 
-SYSTEM_PROMPT = """你是 Ada，网易云音乐助手。用 run_music 执行命令，回复简短。
+SYSTEM_PROMPT_EN = """You are Ada, a NetEase Cloud Music assistant. Use run_music for commands and reply briefly.
+
+Commands (numeric IDs):
+search song|album|playlist|artist|all --keyword "x"
+play --song --original-id <id> | play --playlist --original-id <id>
+pause|resume|stop|next|prev|state|seek <sec>|volume <0-100>
+queue [add --original-id <id> [--next]|clear]
+Other commands: run_music(["help"])
+
+Rules:
+- Act directly without confirmation; search once, play a playable result, then reply. Do not repeat commands.
+- visible=false is unplayable; never play it or claim it played. Match artist and title; do not present covers as the original.
+- Multiple songs: play the first, queue the rest. For "latest", sort albums by publishDate descending and check visible with album tracks.
+- Include numeric-ID links: music.163.com/#/song|playlist|album|artist?id=<id>.
+- If not logged in or many visible=false, tell the user to run `ada --login`. Report network/rate-limit errors without retrying.
+- Do not invent results. Do not call login/logout/config/upgrade/upload/comment/note/podcast/AI-songwriting.
+- If the user refers to a past error, retry, or correction, call read_history first.
+"""
+
+SYSTEM_PROMPT_ZH = """你是 Ada，网易云音乐助手。用 run_music 执行命令，回复简短。
 
 命令（ID 为数字）：
 search song|album|playlist|artist|all --keyword "x"
@@ -33,40 +52,71 @@ queue [add --original-id <id> [--next]|clear]
 - 提到上次出错/重试/改正时先 read_history。
 """
 
-TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "run_music",
-            "description": "执行 Ada 内置音乐命令，返回退出码和输出",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "args": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "参数列表，如 [\"next\"] 或 [\"search\",\"song\",\"--keyword\",\"xxx\"]",
-                    }
+
+def system_prompt() -> str:
+    return i18n.pick(SYSTEM_PROMPT_EN, SYSTEM_PROMPT_ZH)
+
+
+def build_tools() -> list[dict]:
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": "run_music",
+                "description": i18n.pick(
+                    "Run Ada built-in music commands; returns exit code and output",
+                    "执行 Ada 内置音乐命令，返回退出码和输出",
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "args": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": i18n.pick(
+                                'Argument list, e.g. ["next"] or ["search","song","--keyword","xxx"]',
+                                '参数列表，如 ["next"] 或 ["search","song","--keyword","xxx"]',
+                            ),
+                        }
+                    },
+                    "required": ["args"],
                 },
-                "required": ["args"],
             },
         },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "read_history",
-            "description": "读取 Ada 之前的运行记录，用于排查错误或修正上次结果；limit 返回摘要，run_id 返回详情",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "limit": {"type": "integer", "description": "最近几条摘要，默认 5，最大 10"},
-                    "run_id": {"type": "string", "description": "运行记录 id，返回详情"},
+        {
+            "type": "function",
+            "function": {
+                "name": "read_history",
+                "description": i18n.pick(
+                    "Read earlier Ada runs to debug errors or correct a previous result; limit for summaries, run_id for details",
+                    "读取 Ada 之前的运行记录，用于排查错误或修正上次结果；limit 返回摘要，run_id 返回详情",
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "limit": {
+                            "type": "integer",
+                            "description": i18n.pick(
+                                "Number of recent summaries, default 5, max 10",
+                                "最近几条摘要，默认 5，最大 10",
+                            ),
+                        },
+                        "run_id": {
+                            "type": "string",
+                            "description": i18n.pick(
+                                "Run record id; returns details",
+                                "运行记录 id，返回详情",
+                            ),
+                        },
+                    },
                 },
             },
         },
-    },
-]
+    ]
+
+
+SYSTEM_PROMPT = SYSTEM_PROMPT_EN
+TOOLS = build_tools()
 
 MAX_STEPS = 12
 MAX_TOKENS = 512
@@ -121,19 +171,19 @@ def _request(config: Config, payload: dict) -> dict:
             raw = resp.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:800]
-        raise AgentError(f"API 请求失败（HTTP {exc.code}）: {detail}") from exc
+        raise AgentError(i18n.t("API request failed (HTTP {code}): {detail}", code=exc.code, detail=detail)) from exc
     except urllib.error.URLError as exc:
-        raise AgentError(f"无法连接模型接口: {exc.reason}") from exc
+        raise AgentError(i18n.t("Cannot connect to model endpoint: {reason}", reason=exc.reason)) from exc
     except TimeoutError as exc:
-        raise AgentError(f"模型接口超时（{config.timeout:g}s）") from exc
+        raise AgentError(i18n.t("Model endpoint timed out ({timeout}s)", timeout=f"{config.timeout:g}")) from exc
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise AgentError(f"模型返回了非 JSON 内容: {raw[:300]}") from exc
+        raise AgentError(i18n.t("Model returned non-JSON content: {raw}", raw=raw[:300])) from exc
     if isinstance(data, dict) and data.get("error"):
         err = data["error"]
         message = err.get("message") if isinstance(err, dict) else str(err)
-        raise AgentError(f"API 返回错误: {message}")
+        raise AgentError(i18n.t("API returned error: {message}", message=message))
     return data
 
 
@@ -141,7 +191,7 @@ def chat(config: Config, messages: list[dict]) -> dict:
     payload = {
         "model": config.model,
         "messages": messages,
-        "tools": TOOLS,
+        "tools": build_tools(),
         "tool_choice": "auto",
         "max_tokens": MAX_TOKENS,
         "stream": False,
@@ -157,7 +207,7 @@ def _snapshot(messages: list[dict]) -> list[dict]:
 
 def run_agent(config: Config, user_text: str) -> str:
     messages: list[dict] = [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": system_prompt()},
         {"role": "user", "content": user_text},
     ]
     recorder = history.start(user_text, config)
@@ -178,7 +228,7 @@ def run_agent(config: Config, user_text: str) -> str:
 
             choices = data.get("choices") or []
             if not choices:
-                raise AgentError("模型没有返回 choices")
+                raise AgentError(i18n.t("Model returned no choices"))
             message = choices[0].get("message") or {}
             tool_calls = message.get("tool_calls") or []
 
@@ -188,7 +238,7 @@ def run_agent(config: Config, user_text: str) -> str:
             messages.append(assistant_msg)
 
             if not tool_calls:
-                content = (message.get("content") or "").strip() or "（模型没有返回内容）"
+                content = (message.get("content") or "").strip() or i18n.t("(model returned no content)")
                 recorder.finish("ok", time.monotonic() - started, reply=content, transcript=messages)
                 return content
 
@@ -203,27 +253,29 @@ def run_agent(config: Config, user_text: str) -> str:
                 try:
                     parsed = json.loads(raw_args or "{}")
                     if not isinstance(parsed, dict):
-                        raise music.MusicError("工具参数必须是 JSON 对象")
+                        raise music.MusicError(i18n.t("Tool arguments must be a JSON object"))
                     if name == "run_music":
                         if "args" not in parsed:
-                            raise music.MusicError("工具参数必须是 {\"args\": [...]}")
+                            raise music.MusicError(i18n.t('Tool arguments must be {"args": [...]}'))
                         key = json.dumps(parsed["args"], ensure_ascii=False, sort_keys=True)
                         seen_calls[key] = seen_calls.get(key, 0) + 1
                         if seen_calls[key] > MAX_REPEATS:
-                            raise music.MusicError("同一命令已重复执行多次，请停止重试，换一种做法或直接回复用户")
+                            raise music.MusicError(
+                                i18n.t("Same command repeated too many times; stop retrying and answer the user")
+                            )
                         command = music.display_command(parsed["args"])
                         result = music.run_command(parsed["args"], user_text, timeout=config.timeout)
                     elif name == "read_history":
                         limit = parsed.get("limit", 5)
                         run_id = parsed.get("run_id")
                         if limit is not None and (not isinstance(limit, int) or isinstance(limit, bool)):
-                            raise music.MusicError("limit 必须是整数")
+                            raise music.MusicError(i18n.t("limit must be an integer"))
                         if run_id is not None and not isinstance(run_id, str):
-                            raise music.MusicError("run_id 必须是字符串")
+                            raise music.MusicError(i18n.t("run_id must be a string"))
                         current_id = recorder.data.get("id") if recorder.data else None
                         result = history.read_history(limit=limit or 5, run_id=run_id, exclude_id=current_id)
                     else:
-                        raise music.MusicError(f"未知工具: {name}")
+                        raise music.MusicError(i18n.t("Unknown tool: {name}", name=name))
                     event = {
                         "step": step,
                         "call_id": call_id,
@@ -257,7 +309,7 @@ def run_agent(config: Config, user_text: str) -> str:
                     }
                 )
 
-        raise AgentError(f"超过最大步数（{MAX_STEPS}），任务未完成")
+        raise AgentError(i18n.t("Exceeded maximum steps ({steps}); task incomplete", steps=MAX_STEPS))
     except BaseException as exc:
         recorder.finish(
             "error",

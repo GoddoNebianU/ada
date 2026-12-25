@@ -5,7 +5,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from ada import agent, backend, cli, config, history, music, player_daemon
+from ada import agent, backend, cli, config, history, i18n, music, player_daemon
+
+os.environ["ADA_LANG"] = "en"
 
 
 class MusicTests(unittest.TestCase):
@@ -28,7 +30,7 @@ class MusicTests(unittest.TestCase):
 
     def test_rejects_non_numeric_id(self):
         out = music.run_command(["play", "--song", "--original-id", "ABC"])
-        self.assertIn("数字 ID", out)
+        self.assertIn("numeric IDs", out)
 
     def test_search_song_uses_backend_and_condenses(self):
         raw = {"songCount": 1, "songs": [{"id": 19292984, "name": "Love Story"}]}
@@ -635,7 +637,7 @@ class AgentTests(unittest.TestCase):
             with self.assertRaises(agent.AgentError):
                 agent.run_agent(self.cfg, "状态")
         self.assertEqual(run.call_count, agent.MAX_REPEATS)
-        self.assertIn("重复", snapshots[3][-1]["content"])
+        self.assertIn("repeated", snapshots[3][-1]["content"])
         self.assertEqual(len(snapshots), agent.MAX_STEPS)
 
     def test_read_history_tool_route(self):
@@ -689,6 +691,38 @@ class AgentTests(unittest.TestCase):
         self.assertEqual(agent.endpoint("https://x/v1"), "https://x/v1/chat/completions")
         self.assertEqual(agent.endpoint("https://x/v1/"), "https://x/v1/chat/completions")
         self.assertEqual(agent.endpoint("https://x/v1/chat/completions"), "https://x/v1/chat/completions")
+
+
+class I18nTests(unittest.TestCase):
+    def test_default_is_english(self):
+        with mock.patch.dict(os.environ, {"ADA_LANG": "", "LC_ALL": "C.UTF-8", "LANG": "C.UTF-8"}, clear=False):
+            os.environ.pop("LC_MESSAGES", None)
+            self.assertEqual(i18n.lang(), "en")
+            self.assertIn("Usage:", cli.usage())
+            self.assertIn("Built-in music commands", music.usage())
+            self.assertIn("You are Ada", agent.system_prompt())
+            self.assertIn("Run Ada built-in music commands", agent.build_tools()[0]["function"]["description"])
+
+    def test_chinese_override(self):
+        with mock.patch.dict(os.environ, {"ADA_LANG": "zh"}):
+            self.assertEqual(i18n.lang(), "zh")
+            self.assertIn("用法:", cli.usage())
+            self.assertIn("内置音乐后端命令", music.usage())
+            self.assertIn("你是 Ada", agent.system_prompt())
+            self.assertIn("执行 Ada 内置音乐命令", agent.build_tools()[0]["function"]["description"])
+            self.assertEqual(i18n.t("Missing ID argument"), "缺少 ID 参数")
+
+    def test_zh_locale_detected_and_other_locales_fallback(self):
+        with mock.patch.dict(
+            os.environ, {"ADA_LANG": "", "LC_ALL": "zh_CN.UTF-8", "LANG": "zh_CN.UTF-8"}, clear=False
+        ):
+            os.environ.pop("LC_MESSAGES", None)
+            self.assertEqual(i18n.lang(), "zh")
+        with mock.patch.dict(
+            os.environ, {"ADA_LANG": "", "LC_ALL": "fr_FR.UTF-8", "LANG": "fr_FR.UTF-8"}, clear=False
+        ):
+            os.environ.pop("LC_MESSAGES", None)
+            self.assertEqual(i18n.lang(), "en")
 
 
 class CliTests(unittest.TestCase):

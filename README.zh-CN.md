@@ -73,6 +73,7 @@ ada history --run-id <id>
 | `model` | `ADA_MODEL` | 必需 |
 | `effort` | `ADA_EFFORT` | 可选，`reasoning_effort`，默认 `none` |
 | `timeout` | `ADA_TIMEOUT` | 可选，超时秒数，默认 `60` |
+| — | `ADA_LANG` | 可选，界面/提示词语言：`en`（默认）或 `zh` |
 
 ```toml
 api_key = "oc_sk_..."
@@ -82,6 +83,8 @@ effort = "none"
 timeout = 60
 proxy = "http://127.0.0.1:7890"
 ```
+
+语言：默认英文，设置 `ADA_LANG=zh`（或 `zh_*` locale）切换中文。
 
 后端选项：`ADA_MUSIC_COOKIE`、`ADA_API_DIR`、`ADA_API_PORT`、`ADA_API_URL`、`ADA_API_PACKAGE`、`ADA_QUALITY`（默认 `jymaster`）、`ADA_MPV`、`ADA_NODE`、`ADA_NPM`。
 

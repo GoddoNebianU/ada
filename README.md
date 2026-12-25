@@ -73,6 +73,7 @@ Environment variables override `~/.config/ada/config.toml` (`ADA_CONFIG` changes
 | `model` | `ADA_MODEL` | Required |
 | `effort` | `ADA_EFFORT` | Optional `reasoning_effort`, default `none` |
 | `timeout` | `ADA_TIMEOUT` | Optional seconds, default `60` |
+| — | `ADA_LANG` | Optional UI/prompt language: `en` (default) or `zh` |
 
 ```toml
 api_key = "oc_sk_..."
@@ -82,6 +83,8 @@ effort = "none"
 timeout = 60
 proxy = "http://127.0.0.1:7890"
 ```
+
+Language: English by default; set `ADA_LANG=zh` (or a `zh_*` locale) for Chinese.
 
 Backend options: `ADA_MUSIC_COOKIE`, `ADA_API_DIR`, `ADA_API_PORT`, `ADA_API_URL`, `ADA_API_PACKAGE`, `ADA_QUALITY` (default `jymaster`), `ADA_MPV`, `ADA_NODE`, `ADA_NPM`.
 

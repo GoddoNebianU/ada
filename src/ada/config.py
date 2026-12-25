@@ -11,6 +11,8 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import i18n
+
 
 class ConfigError(Exception):
     pass
@@ -41,7 +43,7 @@ def _read_file(path: Path) -> dict:
         with path.open("rb") as fh:
             return tomllib.load(fh)
     except (OSError, tomllib.TOMLDecodeError) as exc:
-        raise ConfigError(f"无法读取配置文件 {path}: {exc}") from exc
+        raise ConfigError(i18n.t("Cannot read config file {path}: {exc}", path=path, exc=exc)) from exc
 
 
 def _pick(env_names: tuple[str, ...], data: dict, key: str) -> str:
@@ -67,20 +69,24 @@ def load_config() -> Config:
 
     missing = []
     if not api_key:
-        missing.append("api_key (ADA_API_KEY 或 OPENCODE_API_KEY)")
+        missing.append(i18n.t("api_key (ADA_API_KEY or OPENCODE_API_KEY)"))
     if not base_url:
-        missing.append("base_url (ADA_BASE_URL)")
+        missing.append(i18n.t("base_url (ADA_BASE_URL)"))
     if not model:
-        missing.append("model (ADA_MODEL)")
+        missing.append(i18n.t("model (ADA_MODEL)"))
     if missing:
         raise ConfigError(
-            "缺少配置: " + ", ".join(missing) + f"\n请设置环境变量或写入 {path}（参考 config.example.toml）。"
+            i18n.t(
+                "Missing config: {missing}\nSet env vars or write {path} (see config.example.toml).",
+                missing=", ".join(missing),
+                path=path,
+            )
         )
 
     try:
         timeout = float(timeout_raw) if timeout_raw else 60.0
     except ValueError as exc:
-        raise ConfigError(f"timeout 必须是数字: {timeout_raw!r}") from exc
+        raise ConfigError(i18n.t("timeout must be a number: {raw}", raw=repr(timeout_raw))) from exc
 
     return Config(
         api_key=api_key,

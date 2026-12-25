@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import __version__, paths
+from . import __version__, i18n, paths
 from .player_daemon import SOCKET_NAME, PlayerError
 
 COMMAND_TIMEOUT = float(os.environ.get("ADA_PLAYER_TIMEOUT", "90"))
@@ -49,7 +49,7 @@ def _connect_or_spawn():
             if attempt == 0:
                 _spawn()
             time.sleep(0.1)
-    raise PlayerError(f"无法连接播放器守护进程: {last_error}")
+    raise PlayerError(i18n.t("Cannot connect to player daemon: {error}", error=last_error))
 
 
 def _send_recv(sock, payload: bytes, timeout: float) -> dict:
@@ -63,19 +63,22 @@ def _send_recv(sock, payload: bytes, timeout: float) -> dict:
                 break
             data += chunk
         if not data.strip():
-            raise PlayerError("播放器守护进程无响应")
+            raise PlayerError(i18n.t("Player daemon did not respond"))
         resp = json.loads(data.decode("utf-8"))
         if not isinstance(resp, dict):
-            raise PlayerError("播放器守护进程返回了无效数据")
+            raise PlayerError(i18n.t("Player daemon returned invalid data"))
         return resp
     except socket.timeout as exc:
         raise PlayerError(
-            f"播放器响应超时（{timeout:g}s，可能正在获取音源或网络卡住，请稍后用 state 查看）"
+            i18n.t(
+                "Player response timed out ({timeout}s; fetching source or network may be stuck, check state later)",
+                timeout=f"{timeout:g}",
+            )
         ) from exc
     except OSError as exc:
-        raise PlayerError(f"与播放器守护进程通信失败: {exc}") from exc
+        raise PlayerError(i18n.t("Failed to communicate with player daemon: {exc}", exc=exc)) from exc
     except json.JSONDecodeError as exc:
-        raise PlayerError("播放器守护进程返回了无效数据") from exc
+        raise PlayerError(i18n.t("Player daemon returned invalid data")) from exc
 
 
 def _daemon_pids() -> list[int]:
@@ -144,7 +147,7 @@ def request(cmd: str, **params) -> dict:
             _kill_daemons()
             time.sleep(0.2)
             continue
-        raise PlayerError("播放器守护进程版本不匹配，无法自动重启")
+        raise PlayerError(i18n.t("Player daemon version mismatch; cannot restart automatically"))
 
     sock = _connect_or_spawn()
     try:
@@ -152,7 +155,7 @@ def request(cmd: str, **params) -> dict:
     finally:
         sock.close()
     if not resp.get("ok"):
-        raise PlayerError(resp.get("error") or "播放器命令失败")
+        raise PlayerError(resp.get("error") or i18n.t("Player command failed"))
     return resp.get("result") or {}
 
 

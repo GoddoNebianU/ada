@@ -1,8 +1,7 @@
 """Built-in music backend: NeteaseCloudMusicApiEnhanced/api-enhanced + cookie login.
 
-Ada no longer calls the external ncm-cli binary. Instead it runs a local
-api-enhanced server (installed on demand) that speaks the NetEase app protocol,
-so VIP / licensed tracks match what the phone app can play.
+Runs a local api-enhanced server (installed on demand) that speaks the NetEase
+app protocol, so VIP / licensed tracks match what the phone app can play.
 """
 
 from __future__ import annotations
@@ -22,7 +21,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import paths
+from . import i18n, paths
 
 API_PACKAGE = os.environ.get("ADA_API_PACKAGE", "@neteasecloudmusicapienhanced/api@4.42.0")
 DEFAULT_PORT = 39001
@@ -48,7 +47,7 @@ def api_port() -> int:
         try:
             return int(raw)
         except ValueError as exc:
-            raise BackendError(f"ADA_API_PORT 必须是数字: {raw!r}") from exc
+            raise BackendError(i18n.t("ADA_API_PORT must be a number: {raw}", raw=repr(raw))) from exc
     return DEFAULT_PORT
 
 
@@ -133,14 +132,16 @@ def _app_js(directory: Path) -> Path:
 def _node() -> str:
     node = os.environ.get("ADA_NODE") or shutil.which("node")
     if not node:
-        raise BackendError("未找到 node：内置音乐后端需要 Node.js >= 22")
+        raise BackendError(i18n.t("node not found: built-in backend requires Node.js >= 22"))
     try:
         version = subprocess.run([node, "--version"], capture_output=True, text=True, timeout=5).stdout.strip()
         major = int(version.lstrip("v").split(".")[0])
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        raise BackendError(f"无法检测 Node.js 版本: {exc}") from exc
+        raise BackendError(i18n.t("Failed to detect Node.js version: {exc}", exc=exc)) from exc
     if major < MIN_NODE_MAJOR:
-        raise BackendError(f"内置音乐后端需要 Node.js >= {MIN_NODE_MAJOR}（当前 {version}）")
+        raise BackendError(
+            i18n.t("Built-in backend requires Node.js >= {major} (found {version})", major=MIN_NODE_MAJOR, version=version)
+        )
     return node
 
 
@@ -158,8 +159,18 @@ def _install(directory: Path) -> Path:
         return app
     npm = os.environ.get("ADA_NPM") or shutil.which("npm")
     if not npm:
-        raise BackendError("未找到 npm：首次运行需要安装内置音乐后端（@neteasecloudmusicapienhanced/api）")
-    print(f"首次运行：正在安装内置音乐后端 {API_PACKAGE} 到 {directory} ...", file=sys.stderr, flush=True)
+        raise BackendError(
+            i18n.t("npm not found: first run needs to install the built-in backend (@neteasecloudmusicapienhanced/api)")
+        )
+    print(
+        i18n.t(
+            "First run: installing built-in backend {package} into {directory} ...",
+            package=API_PACKAGE,
+            directory=directory,
+        ),
+        file=sys.stderr,
+        flush=True,
+    )
     directory.mkdir(parents=True, exist_ok=True)
     proc = subprocess.run(
         [npm, "install", "--prefix", str(directory), "--no-audit", "--no-fund", API_PACKAGE],
@@ -169,7 +180,9 @@ def _install(directory: Path) -> Path:
     )
     if not app.exists():
         detail = (proc.stderr or proc.stdout or "").strip()[-800:]
-        raise BackendError(f"内置音乐后端安装失败（exit={proc.returncode}）: {detail}")
+        raise BackendError(
+            i18n.t("Failed to install built-in backend (exit={code}): {detail}", code=proc.returncode, detail=detail)
+        )
     return app
 
 
@@ -204,7 +217,7 @@ def _pid_alive(pid) -> bool:
 
 
 def _find_backend_pid() -> int | None:
-    """Best-effort lookup of a legacy backend process listening on our port (Linux /proc)."""
+    """Best-effort lookup of a backend process listening on our port (Linux /proc)."""
     want_port = str(api_port())
     proc = Path("/proc")
     if not proc.is_dir():
@@ -301,7 +314,7 @@ def ensure_server() -> None:
         tail = log_path.read_text(encoding="utf-8", errors="replace")[-800:]
     except OSError:
         pass
-    raise BackendError(f"内置音乐后端启动超时（日志 {log_path}）{tail}")
+    raise BackendError(i18n.t("Built-in backend start timed out (log {log}) {tail}", log=log_path, tail=tail))
 
 
 def api(path: str, **params) -> dict:
@@ -329,28 +342,30 @@ def api(path: str, **params) -> dict:
             break
         except urllib.error.HTTPError as exc:
             detail = exc.read()[:300].decode("utf-8", "replace")
-            last_error = f"内置音乐后端 {path} → HTTP {exc.code}: {detail}"
+            last_error = i18n.t("Built-in backend {path} -> HTTP {code}: {detail}", path=path, code=exc.code, detail=detail)
             if exc.code in (502, 503, 504) and attempt < 2:
                 time.sleep(0.5 * (attempt + 1))
                 continue
             raise BackendError(last_error) from exc
         except (urllib.error.URLError, OSError, ValueError) as exc:
-            last_error = f"内置音乐后端不可达: {exc}"
+            last_error = i18n.t("Built-in backend unreachable: {exc}", exc=exc)
             if attempt < 2:
                 time.sleep(0.5 * (attempt + 1))
                 continue
             raise BackendError(last_error) from exc
     if data is None:
-        raise BackendError(last_error or "内置音乐后端请求失败")
+        raise BackendError(last_error or i18n.t("Built-in backend request failed"))
     code = data.get("code")
     if code == 301:
-        raise BackendError("内置音乐后端未登录，请先运行 ada --login")
+        raise BackendError(i18n.t("Built-in backend is not logged in; run ada --login first"))
     if code is not None and code not in ALLOWED_CODES:
         message = data.get("message") or data.get("msg") or ""
-        raise BackendError(f"内置音乐后端 {path} → code={code} {message}".strip())
+        raise BackendError(
+            i18n.t("Built-in backend {path} -> code={code} {message}", path=path, code=code, message=message).strip()
+        )
     if code == 502:
-        message = data.get("msg") or data.get("message") or "上游请求超时"
-        raise BackendError(f"内置音乐后端 {path} → 上游请求失败: {message}")
+        message = data.get("msg") or data.get("message") or i18n.t("Upstream request timed out")
+        raise BackendError(i18n.t("Built-in backend {path} -> upstream failed: {message}", path=path, message=message))
     return data
 
 
@@ -376,7 +391,7 @@ def account() -> dict:
 def qr_start() -> dict:
     key = (api("/login/qr/key").get("data") or {}).get("unikey")
     if not key:
-        raise BackendError("无法获取登录二维码 key")
+        raise BackendError(i18n.t("Failed to get login QR key"))
     data = api("/login/qr/create", key=key, qrimg="true", qrurl="true").get("data") or {}
     url = data.get("qrurl") or ""
     img = data.get("qrimg") or ""
@@ -398,17 +413,17 @@ def qr_check(key: str) -> dict:
     if code == 803:
         if d.get("cookie"):
             save_cookie(d["cookie"])
-        return {"status": "ok", "message": d.get("message") or "登录成功"}
+        return {"status": "ok", "message": d.get("message") or i18n.t("Login succeeded. Cookie saved.")}
     if code == 800:
-        return {"status": "expired", "message": "二维码已过期"}
+        return {"status": "expired", "message": i18n.t("QR code expired")}
     if code == 802:
-        return {"status": "scanned", "message": "已扫码，请在手机上确认"}
-    return {"status": "waiting", "message": d.get("message") or "等待扫码"}
+        return {"status": "scanned", "message": i18n.t("Scanned; confirm on your phone")}
+    return {"status": "waiting", "message": d.get("message") or i18n.t("Waiting for scan")}
 
 
 def logout() -> dict:
     clear_cookie()
-    return {"success": True, "message": "已删除本地登录 cookie"}
+    return {"success": True, "message": i18n.t("Local login cookie removed")}
 
 
 # ───────────────────────── catalog helpers ─────────────────────────
@@ -486,7 +501,7 @@ def rows(songs: list, privileges: list | None = None) -> list:
 def song_by_id(sid) -> dict:
     songs, privileges = detail([sid])
     if not songs:
-        raise BackendError(f"歌曲不存在: {sid}")
+        raise BackendError(i18n.t("Song not found: {sid}", sid=sid))
     return row(songs[0], privileges[0] if privileges else None)
 
 
@@ -518,7 +533,7 @@ def stream_url(sid) -> dict:
         item = items[0] if items else {}
         if item.get("url"):
             return item
-    raise BackendError("这首歌曲暂无音源或暂无播放权限（可能需要登录、会员，或开放平台无授权）")
+    raise BackendError(i18n.t("No playable source or permission (login/VIP/region may be required)"))
 
 
 def lyrics(sid) -> dict:
@@ -532,7 +547,7 @@ def lyrics(sid) -> dict:
 
 def like(sid, liked: bool) -> dict:
     api("/like", id=sid, like="true" if liked else "false")
-    return {"success": True, "message": "已红心" if liked else "已取消红心"}
+    return {"success": True, "message": i18n.t("Liked") if liked else i18n.t("Unliked")}
 
 
 def user_playlists(uid) -> list:

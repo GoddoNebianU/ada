@@ -1,10 +1,10 @@
-"""Built-in music commands: ncm-cli-like syntax on top of api-enhanced + mpv."""
+"""Built-in music commands on top of api-enhanced + mpv."""
 
 from __future__ import annotations
 
 import json
 
-from . import backend, player
+from . import backend, i18n, player
 from .player_daemon import PlayerError
 
 MAX_RECORDS = 15
@@ -22,7 +22,25 @@ BLOCKED_TOP = {
     "aisong",
 }
 
-USAGE = """内置音乐后端命令（不再依赖系统 ncm-cli；所有 ID 均为数字）：
+USAGE_EN = """Built-in music commands (all IDs are numeric):
+  Login in terminal: ada --login
+  search song|album|playlist|artist|all --keyword "xxx"
+  play --song --original-id <id> [--encrypted-id <id>]
+  play --playlist --original-id <playlist-id> [--encrypted-id <playlist-id>]
+  pause | resume | stop | next | prev | state
+  seek <seconds> | volume <0-100>
+  queue | queue add --original-id <id> [--next] | queue clear
+  song like|dislike --original-id <id>
+  song lyric --original-id <id>
+  playlist created|collected | playlist create --playlistName "xxx"
+  playlist tracks --playlistId <id> | playlist add|remove --playlistId <id> --ids 1,2
+  album tracks --albumId <id>
+  artist songs --artistId <id>
+  recommend daily | recommend fm
+  user info | user favorite | user history
+"""
+
+USAGE_ZH = """内置音乐后端命令（所有 ID 均为数字）：
   登录由用户在终端运行: ada --login
   search song|album|playlist|artist|all --keyword "xxx"
   play --song --original-id <id> [--encrypted-id <id>]
@@ -39,6 +57,10 @@ USAGE = """内置音乐后端命令（不再依赖系统 ncm-cli；所有 ID 均
   recommend daily | recommend fm
   user info | user favorite | user history
 """
+
+
+def usage() -> str:
+    return i18n.pick(USAGE_EN, USAGE_ZH)
 
 
 class MusicError(Exception):
@@ -93,10 +115,10 @@ def _int_id(opts: dict[str, str], *keys: str) -> int:
             raw = opts[key]
             break
     if not raw:
-        raise MusicError("缺少 ID 参数")
+        raise MusicError(i18n.t("Missing ID argument"))
     raw = raw.strip()
     if not raw.isdigit():
-        raise MusicError(f"内置后端只使用数字 ID，收到: {raw!r}")
+        raise MusicError(i18n.t("Built-in backend uses numeric IDs only, got: {raw}", raw=repr(raw)))
     return int(raw)
 
 
@@ -139,11 +161,11 @@ def _songs_payload(rows: list, total: int | None = None, limit: int = MAX_RECORD
 def _search(args: list[str]) -> dict:
     positional, opts = _parse(args)
     if not positional:
-        raise MusicError("search 需要子命令: song|album|playlist|artist|all")
+        raise MusicError(i18n.t("search requires a subcommand: song|album|playlist|artist|all"))
     sub = positional[0]
     keyword = opts.get("keyword") or opts.get("k") or (positional[1] if len(positional) > 1 else "")
     if not keyword:
-        raise MusicError('search 需要 --keyword "关键词"')
+        raise MusicError(i18n.t('search requires --keyword "keyword"'))
     if sub == "song":
         result = backend.search_raw(keyword, 1, _limit(opts, 30))
         songs = result.get("songs") or []
@@ -226,7 +248,7 @@ def _search(args: list[str]) -> dict:
             else:
                 out[key] = [backend.playlist_row(p) for p in source[:5] if isinstance(p, dict)]
         return out
-    raise MusicError(f"不支持的搜索类型: {sub}")
+    raise MusicError(i18n.t("Unsupported search type: {sub}", sub=sub))
 
 
 def _play(args: list[str]) -> dict:
@@ -247,13 +269,13 @@ def _queue(args: list[str]) -> dict:
         return player.request("queue_add", id=sid, next=opts.get("next") == "true")
     if sub == "clear":
         return player.request("queue_clear")
-    raise MusicError(f"不支持的 queue 子命令: {sub}")
+    raise MusicError(i18n.t("Unsupported queue subcommand: {sub}", sub=sub))
 
 
 def _song(args: list[str]) -> dict:
     positional, opts = _parse(args)
     if not positional:
-        raise MusicError("song 需要子命令: like|dislike|lyric")
+        raise MusicError(i18n.t("song requires a subcommand: like|dislike|lyric"))
     sub = positional[0]
     sid = _int_id(opts, "original-id", "encrypted-id", "id")
     if sub == "like":
@@ -262,18 +284,18 @@ def _song(args: list[str]) -> dict:
         return backend.like(sid, False)
     if sub == "lyric":
         return {"code": 200, "data": backend.lyrics(sid)}
-    raise MusicError(f"不支持的 song 子命令: {sub}")
+    raise MusicError(i18n.t("Unsupported song subcommand: {sub}", sub=sub))
 
 
 def _playlist(args: list[str]) -> dict:
     positional, opts = _parse(args)
     if not positional:
-        raise MusicError("playlist 需要子命令: created|collected|create|tracks|add|remove")
+        raise MusicError(i18n.t("playlist requires a subcommand: created|collected|create|tracks|add|remove"))
     sub = positional[0]
     if sub in ("created", "collected"):
         acc = backend.account()
         if not acc.get("logged_in"):
-            raise MusicError("内置音乐后端未登录，请先运行 ada --login")
+            raise MusicError(i18n.t("Built-in backend is not logged in; run ada --login first"))
         uid = acc["uid"]
         playlists = backend.user_playlists(uid)
         created = [(p.get("creator") or {}).get("userId") == uid for p in playlists]
@@ -282,11 +304,11 @@ def _playlist(args: list[str]) -> dict:
     if sub == "create":
         name = opts.get("playlistName") or opts.get("name") or (positional[1] if len(positional) > 1 else "")
         if not name:
-            raise MusicError('playlist create 需要 --playlistName "歌单名"')
+            raise MusicError(i18n.t('playlist create requires --playlistName "name"'))
         d = backend.api("/playlist/create", name=name, privacy=0)
         pl = d.get("playlist") or d
         pid = pl.get("id") if isinstance(pl, dict) else d.get("id")
-        return {"success": True, "id": pid, "message": f"已创建歌单「{name}」"}
+        return {"success": True, "id": pid, "message": i18n.t('Created playlist "{name}"', name=name)}
     if sub == "tracks":
         pid = _int_id(opts, "playlistId", "id", "original-id")
         info = backend.playlist_detail(pid)
@@ -299,16 +321,17 @@ def _playlist(args: list[str]) -> dict:
         pid = _int_id(opts, "playlistId", "id", "original-id")
         ids = opts.get("ids") or opts.get("songIds") or opts.get("original-id") or (positional[1] if len(positional) > 1 else "")
         if not ids:
-            raise MusicError("playlist add/remove 需要 --ids 1,2,3")
+            raise MusicError(i18n.t("playlist add/remove requires --ids 1,2,3"))
         clean = [x.strip() for x in ids.split(",") if x.strip().isdigit()]
         if not clean:
-            raise MusicError("--ids 必须是逗号分隔的数字 ID")
+            raise MusicError(i18n.t("--ids must be comma-separated numeric IDs"))
         d = backend.api("/playlist/tracks", op="add" if sub == "add" else "del", pid=pid, tracks=",".join(clean))
         body = d.get("body") if isinstance(d.get("body"), dict) else d
         if body.get("status") is False or (body.get("code") not in (200, None) and body.get("status") is None):
-            raise MusicError(str(body.get("message") or body.get("body") or "歌单操作失败"))
-        return {"success": True, "message": f"已{'加入' if sub == 'add' else '移除'} {len(clean)} 首歌曲"}
-    raise MusicError(f"不支持的 playlist 子命令: {sub}")
+            raise MusicError(str(body.get("message") or body.get("body") or i18n.t("Playlist operation failed")))
+        key = "Added {count} song(s)" if sub == "add" else "Removed {count} song(s)"
+        return {"success": True, "message": i18n.t(key, count=len(clean))}
+    raise MusicError(i18n.t("Unsupported playlist subcommand: {sub}", sub=sub))
 
 
 def _recommend(args: list[str]) -> dict:
@@ -322,7 +345,7 @@ def _recommend(args: list[str]) -> dict:
     if sub == "fm":
         songs = backend.api("/personal_fm", limit=_limit(opts, 10)).get("data") or []
         return {"code": 200, "records": [_slim_song(r) for r in backend.rows(songs, [])[:MAX_RECORDS]]}
-    raise MusicError(f"不支持的 recommend 子命令: {sub}")
+    raise MusicError(i18n.t("Unsupported recommend subcommand: {sub}", sub=sub))
 
 
 def _user(args: list[str]) -> dict:
@@ -331,17 +354,17 @@ def _user(args: list[str]) -> dict:
     if sub == "info":
         acc = backend.account()
         if not acc.get("logged_in"):
-            return {"success": True, "logged_in": False, "message": "未登录，请运行 ada --login"}
+            return {"success": True, "logged_in": False, "message": i18n.t("Not logged in; run ada --login")}
         return {"success": True, "logged_in": True, **acc}
     acc = backend.account()
     if not acc.get("logged_in"):
-        raise MusicError("内置音乐后端未登录，请先运行 ada --login")
+        raise MusicError(i18n.t("Built-in backend is not logged in; run ada --login first"))
     uid = acc["uid"]
     playlists = backend.user_playlists(uid)
     if sub == "favorite":
         liked = next((p for p in playlists if p.get("specialType") == 5), playlists[0] if playlists else None)
         if not liked:
-            raise MusicError("没有找到红心歌单")
+            raise MusicError(i18n.t("No liked playlist found"))
         rows = backend.playlist_songs(liked.get("id"), limit=_limit(opts, 100, 1000))
         payload = _songs_payload(rows, limit=MAX_RECORDS)
         payload["playlist"] = backend.playlist_row(liked)
@@ -352,14 +375,14 @@ def _user(args: list[str]) -> dict:
         items = (d.get("data") or {}).get("list") or []
         songs = [x.get("data") or {} for x in items if isinstance(x, dict) and isinstance(x.get("data"), dict)]
         return {"code": 200, "records": [_slim_song(r) for r in backend.rows(songs)[:MAX_RECORDS]]}
-    raise MusicError(f"不支持的 user 子命令: {sub}")
+    raise MusicError(i18n.t("Unsupported user subcommand: {sub}", sub=sub))
 
 
 def _album(args: list[str]) -> dict:
     positional, opts = _parse(args)
     sub = positional[0] if positional else "tracks"
     if sub != "tracks":
-        raise MusicError(f"不支持的 album 子命令: {sub}")
+        raise MusicError(i18n.t("Unsupported album subcommand: {sub}", sub=sub))
     aid = _int_id(opts, "albumId", "id", "original-id")
     info = backend.album_info(aid)
     album = info.get("album") or {}
@@ -381,7 +404,7 @@ def _artist(args: list[str]) -> dict:
     positional, opts = _parse(args)
     sub = positional[0] if positional else "songs"
     if sub not in ("songs", "top"):
-        raise MusicError(f"不支持的 artist 子命令: {sub}")
+        raise MusicError(i18n.t("Unsupported artist subcommand: {sub}", sub=sub))
     aid = _int_id(opts, "artistId", "id", "original-id")
     d = backend.api("/artists", id=aid)
     songs = d.get("hotSongs") or []
@@ -392,7 +415,9 @@ def _artist(args: list[str]) -> dict:
 def _format(code: int, payload, max_output: int | None = MAX_OUTPUT) -> str:
     text = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     if max_output and len(text) > max_output:
-        text = text[:max_output] + f"…（输出过长，已截断 {len(text) - max_output} 字符）"
+        text = text[:max_output] + i18n.t(
+            "… (output too long; {count} characters truncated)", count=len(text) - max_output
+        )
     return f"exit={code}\n{text}"
 
 
@@ -401,14 +426,14 @@ def run_command(args: list[str], user_text: str = "", timeout: float = 60.0, max
     try:
         cmd = _strip(args)
         if not cmd:
-            raise MusicError("命令为空")
+            raise MusicError(i18n.t("Command is empty"))
         if cmd[0] == "help" or any(arg in ("-h", "--help") for arg in cmd):
-            return _format(0, {"usage": USAGE}, max_output)
+            return _format(0, {"usage": usage()}, max_output)
         top = cmd[0]
         if top.startswith("-"):
-            raise MusicError(f"非法命令: {top!r}")
+            raise MusicError(i18n.t("Invalid command: {top}", top=repr(top)))
         if top in BLOCKED_TOP:
-            raise MusicError(f"出于安全考虑，ada 不允许执行 {top}")
+            raise MusicError(i18n.t("ada does not allow {top} for safety", top=top))
         rest = cmd[1:]
         handlers = {
             "search": _search,
@@ -431,7 +456,7 @@ def run_command(args: list[str], user_text: str = "", timeout: float = 60.0, max
             try:
                 seconds = float(raw)
             except ValueError as exc:
-                raise MusicError("seek 需要秒数") from exc
+                raise MusicError(i18n.t("seek requires seconds")) from exc
             return _format(0, player.request("seek", seconds=seconds), max_output)
         if top == "volume":
             positional, opts = _parse(rest)
@@ -439,11 +464,11 @@ def run_command(args: list[str], user_text: str = "", timeout: float = 60.0, max
             try:
                 level = int(raw)
             except ValueError as exc:
-                raise MusicError("volume 需要 0-100 的整数") from exc
+                raise MusicError(i18n.t("volume requires an integer 0-100")) from exc
             return _format(0, player.request("volume", level=level), max_output)
         handler = handlers.get(top)
         if not handler:
-            raise MusicError(f"内置后端不支持命令: {top}")
+            raise MusicError(i18n.t("Unsupported built-in command: {top}", top=top))
         return _format(0, handler(rest), max_output)
     except (MusicError, backend.BackendError, PlayerError) as exc:
         return _format(1, {"success": False, "message": str(exc)}, max_output)

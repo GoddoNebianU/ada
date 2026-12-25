@@ -8,11 +8,31 @@ import subprocess
 import sys
 import time
 
-from . import history, music
+from . import history, i18n, music
 from .agent import AgentError, run_agent
 from .config import ConfigError, config_path, load_config
 
-USAGE = """用法:
+USAGE_EN = """Usage:
+  ada "<text>"                             Ask the AI to control NetEase Cloud Music
+  ada music <command...>                  Run a music command directly (like run_music)
+  ada history [--limit N] [--run-id ID]   Read run history (like read_history)
+  ada tools                               List AI tools
+  ada music help                          List music commands
+  ada --login | --logout                  QR login / logout
+
+Tool aliases: ada run_music ... / ada read_history ...
+
+Config (env or ~/.config/ada/config.toml):
+  required: ADA_API_KEY or OPENCODE_API_KEY, ADA_BASE_URL, ADA_MODEL
+  optional: ADA_EFFORT (default none), ADA_TIMEOUT (default 60), proxy, ADA_LANG (en/zh)
+
+Examples:
+  ada "skip"
+  ada "play Jay Chou's Sunny Day"
+  ada music state
+"""
+
+USAGE_ZH = """用法:
   ada "<自然语言>"                         让 AI 操作网易云音乐
   ada music <命令...>                      直接执行音乐命令（同 run_music）
   ada history [--limit N] [--run-id ID]    查看运行历史（同 read_history）
@@ -24,7 +44,7 @@ USAGE = """用法:
 
 配置（环境变量或 ~/.config/ada/config.toml）:
   ADA_API_KEY 或 OPENCODE_API_KEY, ADA_BASE_URL, ADA_MODEL 必需
-  可选: ADA_EFFORT（默认 none）、ADA_TIMEOUT（默认 60）、proxy
+  可选: ADA_EFFORT（默认 none）、ADA_TIMEOUT（默认 60）、proxy、ADA_LANG（en/zh）
 
 示例:
   ada "切歌"
@@ -33,9 +53,27 @@ USAGE = """用法:
 """
 
 TOOL_USAGE = [
-    ("run_music", "ada music <命令...>", "执行内置音乐命令（搜索/播放/队列/歌单等），ada music help 查看全部命令"),
-    ("read_history", "ada history [--limit N] [--run-id ID]", "读取 Ada 之前的运行历史摘要或某次运行详情"),
+    (
+        "run_music",
+        "ada music <command...>",
+        i18n.pick(
+            "Run built-in music commands (search/play/queue/playlist). See ada music help.",
+            "执行内置音乐命令（搜索/播放/队列/歌单等），ada music help 查看全部命令",
+        ),
+    ),
+    (
+        "read_history",
+        "ada history [--limit N] [--run-id ID]",
+        i18n.pick(
+            "Read recent run summaries or one run's details.",
+            "读取 Ada 之前的运行历史摘要或某次运行详情",
+        ),
+    ),
 ]
+
+
+def usage() -> str:
+    return i18n.pick(USAGE_EN, USAGE_ZH)
 
 
 def _login() -> int:
@@ -44,13 +82,18 @@ def _login() -> int:
     try:
         info = backend.qr_start()
     except backend.BackendError as exc:
-        print(f"登录失败: {exc}", file=sys.stderr)
-        print("如果二维码接口超时，可设置代理后重试，例如 HTTPS_PROXY=http://127.0.0.1:7890 ada --login", file=sys.stderr)
+        print(i18n.t("Login failed: {exc}", exc=exc), file=sys.stderr)
+        print(
+            i18n.t(
+                "If the QR endpoint times out, set a proxy and retry, e.g. HTTPS_PROXY=http://127.0.0.1:7890 ada --login"
+            ),
+            file=sys.stderr,
+        )
         return 1
 
-    print("请用网易云音乐 App 扫码登录：")
+    print(i18n.t("Scan the QR code with the NetEase Cloud Music app:"))
     if info.get("png"):
-        print(f"二维码图片: {info['png']}")
+        print(i18n.t("QR image: {path}", path=info["png"]))
         opener = shutil.which("xdg-open")
         if opener:
             try:
@@ -58,7 +101,7 @@ def _login() -> int:
             except OSError:
                 pass
     if info.get("url"):
-        print(f"登录链接: {info['url']}")
+        print(i18n.t("Login URL: {url}", url=info["url"]))
     sys.stdout.flush()
 
     last = None
@@ -67,20 +110,20 @@ def _login() -> int:
         try:
             result = backend.qr_check(info["key"])
         except backend.BackendError as exc:
-            print(f"查询登录状态失败: {exc}", file=sys.stderr)
+            print(i18n.t("Failed to check login status: {exc}", exc=exc), file=sys.stderr)
             return 1
         status = result.get("status")
         if status == "ok":
-            print("登录成功，cookie 已保存。")
+            print(i18n.t("Login succeeded. Cookie saved."))
             return 0
         if status == "expired":
-            print("二维码已过期，请重新运行 ada --login。", file=sys.stderr)
+            print(i18n.t("QR code expired. Run ada --login again."), file=sys.stderr)
             return 1
         if status != last and result.get("message"):
             print(result["message"], file=sys.stderr, flush=True)
             last = status
         time.sleep(2)
-    print("等待扫码超时。", file=sys.stderr)
+    print(i18n.t("Timed out waiting for scan."), file=sys.stderr)
     return 1
 
 
@@ -88,7 +131,7 @@ def _logout() -> int:
     from . import backend
 
     backend.logout()
-    print("已清除本地登录 cookie。")
+    print(i18n.t("Local login cookie cleared."))
     return 0
 
 
@@ -104,7 +147,7 @@ def _print_json_text(text: str) -> object:
 
 def _music_cli(argv: list[str]) -> int:
     if not argv:
-        print("用法: ada music <命令...>（ada music help 查看全部命令）", file=sys.stderr)
+        print(i18n.t("Usage: ada music <command...> (see ada music help)"), file=sys.stderr)
         return 2
     result = music.run_command(argv, max_output=None)
     if not result.startswith("exit=") or "\n" not in result:
@@ -138,14 +181,14 @@ def _parse_history_args(argv: list[str]) -> tuple[int, str | None] | None:
         if arg in ("--limit", "-l"):
             i += 1
             if i >= len(argv):
-                raise ValueError("--limit 需要一个整数")
+                raise ValueError(i18n.t("--limit expects an integer"))
             raw = argv[i]
         elif arg.startswith("--limit="):
             raw = arg.split("=", 1)[1]
         elif arg == "--run-id":
             i += 1
             if i >= len(argv):
-                raise ValueError("--run-id 需要一个值")
+                raise ValueError(i18n.t("--run-id expects a value"))
             run_id = argv[i]
             i += 1
             continue
@@ -154,11 +197,11 @@ def _parse_history_args(argv: list[str]) -> tuple[int, str | None] | None:
             i += 1
             continue
         else:
-            raise ValueError(f"未知参数: {arg}")
+            raise ValueError(i18n.t("Unknown option: {arg}", arg=arg))
         try:
             limit = int(raw)
         except ValueError as exc:
-            raise ValueError("--limit 必须是整数") from exc
+            raise ValueError(i18n.t("--limit must be an integer")) from exc
         i += 1
     return limit, run_id
 
@@ -167,10 +210,10 @@ def _history_cli(argv: list[str]) -> int:
     try:
         parsed = _parse_history_args(argv)
     except ValueError as exc:
-        print(f"错误: {exc}", file=sys.stderr)
+        print(i18n.t("Error: {exc}", exc=exc), file=sys.stderr)
         return 2
     if parsed is None:
-        print("用法: ada history [--limit N] [--run-id ID]", file=sys.stderr)
+        print(i18n.t("Usage: ada history [--limit N] [--run-id ID]"), file=sys.stderr)
         return 0
     limit, run_id = parsed
     payload = _print_json_text(history.read_history(limit=limit, run_id=run_id))
@@ -180,18 +223,18 @@ def _history_cli(argv: list[str]) -> int:
 
 
 def _tools_cli() -> int:
-    print("AI 可调用的工具（均可不经过模型直接调用）：")
+    print(i18n.t("AI tools (all callable directly without the model):"))
     for name, cli_form, description in TOOL_USAGE:
         print(f"  {name:12s}  {cli_form}")
         print(f"                {description}")
-    print("\n提示: ada music help 查看所有音乐命令。")
+    print("\n" + i18n.t("Tip: run ada music help for all music commands."))
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if not args or args[0] in ("-h", "--help"):
-        print(USAGE, end="")
+        print(usage(), end="")
         return 0
     if args[0] in ("--login", "login", "logout", "--logout"):
         return _login() if args[0] in ("--login", "login") else _logout()
@@ -204,20 +247,20 @@ def main(argv: list[str] | None = None) -> int:
 
     user_text = " ".join(args).strip()
     if not user_text:
-        print(USAGE, end="")
+        print(usage(), end="")
         return 2
 
     try:
         config = load_config()
     except ConfigError as exc:
-        print(f"配置错误: {exc}", file=sys.stderr)
-        print(f"当前配置文件: {config_path()}", file=sys.stderr)
+        print(i18n.t("Config error: {exc}", exc=exc), file=sys.stderr)
+        print(i18n.t("Config file: {path}", path=config_path()), file=sys.stderr)
         return 2
 
     try:
         reply = run_agent(config, user_text)
     except AgentError as exc:
-        print(f"错误: {exc}", file=sys.stderr)
+        print(i18n.t("Error: {exc}", exc=exc), file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130

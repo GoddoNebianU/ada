@@ -11,7 +11,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import __version__, backend, paths
+from . import __version__, backend, i18n, paths
 
 SOCKET_NAME = "player.sock"
 MPV_SOCK = "mpv.sock"
@@ -76,7 +76,7 @@ class Mpv:
                 start_new_session=True,
             )
         except FileNotFoundError as exc:
-            raise PlayerError("未找到 mpv，请先安装 mpv") from exc
+            raise PlayerError(i18n.t("mpv not found; install mpv first")) from exc
         finally:
             log.close()
         for _ in range(100):
@@ -89,7 +89,7 @@ class Mpv:
             if self.proc.poll() is not None:
                 break
             time.sleep(0.1)
-        raise PlayerError("mpv 启动失败（可查看 ~/.local/state/ada/mpv.log）")
+        raise PlayerError(i18n.t("mpv failed to start (see ~/.local/state/ada/mpv.log)"))
 
     def _attach(self, s: socket.socket) -> None:
         s.connect(str(self.sock_path))
@@ -158,7 +158,7 @@ class Mpv:
             self.sock = None
             with self._pending_lock:
                 self._pending.pop(rid, None)
-            raise PlayerError("mpv IPC 连接断开") from exc
+            raise PlayerError(i18n.t("mpv IPC connection lost")) from exc
         if not event.wait(timeout):
             with self._pending_lock:
                 self._pending.pop(rid, None)
@@ -273,15 +273,15 @@ class PlayerDaemon:
                 self.generation += 1
                 gen = self.generation
             if self.generation != gen:
-                raise PlayerError("播放已取消")
+                raise PlayerError(i18n.t("Playback cancelled"))
             if not self.queue or not (0 <= index < len(self.queue)):
-                raise PlayerError("播放队列为空")
+                raise PlayerError(i18n.t("Playback queue is empty"))
             self.pos = index
             row = self.queue[index]
         info = backend.stream_url(row["id"])
         with self.lock:
             if self.generation != gen:
-                raise PlayerError("播放已取消")
+                raise PlayerError(i18n.t("Playback cancelled"))
             self._play_error_clear()
             self.mpv.connect()
             self.loading = True
@@ -308,10 +308,10 @@ class PlayerDaemon:
                 err = self.load_err
                 self.load_err = None
                 self.loading = False
-                raise PlayerError(f"音源加载失败: {err}")
+                raise PlayerError(i18n.t("Failed to load source: {err}", err=err))
             if self.loading:
                 self.loading = False
-                raise PlayerError("音源加载超时")
+                raise PlayerError(i18n.t("Source load timed out"))
         return self.state()
 
     def state(self) -> dict:
@@ -361,30 +361,38 @@ class PlayerDaemon:
     def play_song(self, sid) -> dict:
         row = backend.song_by_id(sid)
         if not row.get("playable"):
-            raise PlayerError("这首歌当前账号不可播放（无音源或无版权）")
+            raise PlayerError(i18n.t("This song is not playable for this account (no source or copyright)"))
         with self.lock:
             self.generation += 1
             gen = self.generation
             self.queue, self.pos = [row], 0
         state = self._play_index(0, wait=True, gen=gen)
-        return {"success": True, "message": f"正在播放：{row.get('name')} - {row.get('artist')}", "state": state}
+        return {
+            "success": True,
+            "message": i18n.t("Playing: {name} - {artist}", name=row.get("name"), artist=row.get("artist")),
+            "state": state,
+        }
 
     def play_playlist(self, pid) -> dict:
         songs = backend.playlist_songs(pid, limit=1000)
         playable = [s for s in songs if s.get("playable")]
         if not playable:
-            raise PlayerError("这个歌单里没有当前账号可播放的歌曲")
+            raise PlayerError(i18n.t("No playable songs in this playlist for this account"))
         with self.lock:
             self.generation += 1
             gen = self.generation
             self.queue, self.pos = playable, 0
         state = self._play_index(0, wait=True, gen=gen)
-        return {"success": True, "message": f"正在播放歌单（{len(playable)} 首可播放）", "state": state}
+        return {
+            "success": True,
+            "message": i18n.t("Playing playlist ({count} playable)", count=len(playable)),
+            "state": state,
+        }
 
     def queue_add(self, sid, nxt: bool = False) -> dict:
         row = backend.song_by_id(sid)
         if not row.get("playable"):
-            raise PlayerError("这首歌当前账号不可播放（无音源或无版权）")
+            raise PlayerError(i18n.t("This song is not playable for this account (no source or copyright)"))
         with self.lock:
             if not self.queue or self.pos < 0:
                 self.queue, self.pos = [row], 0
@@ -401,8 +409,8 @@ class PlayerDaemon:
                 self.generation += 1
                 gen = self.generation
             state = self._play_index(0, wait=True, gen=gen)
-            return {"success": True, "message": "已加入队列并开始播放", "state": state}
-        return {"success": True, "message": "已加入播放队列"}
+            return {"success": True, "message": i18n.t("Added to queue and started playing"), "state": state}
+        return {"success": True, "message": i18n.t("Added to queue")}
 
     def queue_list(self) -> dict:
         with self.lock:
@@ -434,28 +442,28 @@ class PlayerDaemon:
             pass
         with self.lock:
             self._save()
-        return {"success": True, "message": "已清空播放队列"}
+        return {"success": True, "message": i18n.t("Queue cleared")}
 
     def pause(self) -> dict:
         if not self.mpv.alive() or self.mpv.prop("idle-active"):
-            raise PlayerError("当前没有在播放")
+            raise PlayerError(i18n.t("Nothing is playing"))
         self.mpv.send(["set_property", "pause", True])
-        return {"success": True, "message": "已暂停播放"}
+        return {"success": True, "message": i18n.t("Paused")}
 
     def resume(self) -> dict:
         with self.lock:
             has_queue = bool(self.queue) and 0 <= self.pos < len(self.queue)
         if not has_queue:
-            raise PlayerError("播放队列为空，请先播放歌曲")
+            raise PlayerError(i18n.t("Queue is empty; play a song first"))
         if not self.mpv.alive() or self.mpv.prop("idle-active"):
             with self.lock:
                 self.generation += 1
                 gen = self.generation
                 pos = self.pos
             state = self._play_index(pos, wait=True, gen=gen)
-            return {"success": True, "message": "已恢复播放", "state": state}
+            return {"success": True, "message": i18n.t("Resumed"), "state": state}
         self.mpv.send(["set_property", "pause", False])
-        return {"success": True, "message": "已恢复播放"}
+        return {"success": True, "message": i18n.t("Resumed")}
 
     def stop(self) -> dict:
         try:
@@ -470,12 +478,12 @@ class PlayerDaemon:
             self.load_err = None
             self.play_err = None
             self._save()
-        return {"success": True, "message": "已停止播放"}
+        return {"success": True, "message": i18n.t("Stopped")}
 
     def next(self) -> dict:
         with self.lock:
             if not self.queue:
-                raise PlayerError("播放队列为空")
+                raise PlayerError(i18n.t("Playback queue is empty"))
             self.generation += 1
             gen = self.generation
             nxt = (self.pos + 1) % len(self.queue)
@@ -485,7 +493,7 @@ class PlayerDaemon:
     def prev(self) -> dict:
         with self.lock:
             if not self.queue:
-                raise PlayerError("播放队列为空")
+                raise PlayerError(i18n.t("Playback queue is empty"))
         position = self.mpv.prop("time-pos") if self.mpv.alive() else None
         if isinstance(position, (int, float)) and position > 3:
             self.mpv.send(["seek", 0, "absolute"])
@@ -499,15 +507,15 @@ class PlayerDaemon:
 
     def seek(self, seconds: float) -> dict:
         if not self.mpv.alive():
-            raise PlayerError("当前没有在播放")
+            raise PlayerError(i18n.t("Nothing is playing"))
         self.mpv.send(["seek", float(seconds), "absolute"])
-        return {"success": True, "message": f"已跳转到 {hms(seconds)}"}
+        return {"success": True, "message": i18n.t("Jumped to {time}", time=hms(seconds))}
 
     def volume(self, level: int) -> dict:
         level = max(0, min(100, int(level)))
         self.mpv.connect()
         self.mpv.send(["set_property", "volume", level])
-        return {"success": True, "volume": level, "message": f"音量已设置为 {level}"}
+        return {"success": True, "volume": level, "message": i18n.t("Volume set to {level}", level=level)}
 
     # ───────────────────────── dispatch ─────────────────────────
 
@@ -541,7 +549,7 @@ class PlayerDaemon:
             return self.seek(float(req["seconds"]))
         if cmd == "volume":
             return self.volume(int(req["level"]))
-        raise PlayerError(f"未知播放器命令: {cmd}")
+        raise PlayerError(i18n.t("Unknown player command: {cmd}", cmd=cmd))
 
 
 def socket_path() -> Path:
