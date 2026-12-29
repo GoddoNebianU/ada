@@ -8,6 +8,8 @@
 
 网易云音乐 AI agent 命令行程序。只接收一句自然语言，内置 api-enhanced 后端和 mpv 播放。
 
+![命令行帮助](screenshots/help-zh.png)
+
 ## 前置条件
 
 - `uv`

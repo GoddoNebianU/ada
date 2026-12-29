@@ -8,6 +8,8 @@
 
 AI agent CLI for NetEase Cloud Music. One natural-language argument; built-in api-enhanced backend and mpv playback.
 
+![Command-line help](screenshots/help-en.png)
+
 ## Requirements
 
 - `uv`
